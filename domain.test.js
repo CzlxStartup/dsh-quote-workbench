@@ -12,7 +12,7 @@ const lclFreight = (extra={}) => ({agent:'货代甲',origin:'上海',destination
 const bulkyFreight = (extra={}) => lclFreight({bulky:'是',volume:3,...extra});
 
 test('exports the requested domain API and RMB freight maximum field',()=>{
-  for(const name of ['basic','costs','params','factoryFields','productFields','freightFields','defaults','samples','transportModes','creditCountries','lookupCreditRate','calculate','fcaCost','cfrCost','factoryQuantityKg','validRebate','englishText','validateCalculation','parseQuotes','validateRecord','validateDatabase','averageFreights','localDateString','validityDuration','addValidityDate','factoryValidity']) assert.ok(name in d,name);
+  for(const name of ['basic','costs','params','factoryFields','productFields','freightFields','defaults','samples','transportModes','creditCountries','lookupCreditRate','calculate','calculateContainer','validateContainerPlan','fcaCost','cfrCost','factoryQuantityKg','validRebate','englishText','validateCalculation','parseQuotes','validateRecord','validateDatabase','averageFreights','localDateString','validityDuration','addValidityDate','factoryValidity']) assert.ok(name in d,name);
   assert.ok(d.costs.some(([key])=>key==='seaMax'));
   assert.ok(d.factoryFields.some(([key])=>key==='purity'));
   assert.ok(d.factoryFields.some(([key])=>key==='quality'));
@@ -105,6 +105,140 @@ test('calculation rejects missing, nonfinite and negative amounts in every activ
   for(const n of [null,undefined,'0',-1,101,Infinity]) assert.equal(d.validRebate(n),false);
   for(const n of [0,13,100]) assert.equal(d.validRebate(n),true);
 });
+const containerItem = (mode, qty, extra = {}) => ({ mode, values: { ...input(mode), qty }, ...extra });
+const containerPlan = (items, extra = {}) => ({
+  basis: 'auto', customer: 'Combined customer', customerTerm: 'FOB', place: 'Busan', etd: 'Dec 2026',
+  origin: 'Shanghai', destination: 'Busan', containerType: '40HQ', freightSource: { agent: 'Agent' },
+  sea: 100.01, seaMax: 160.02, local: 50.01, items, ...extra,
+});
+const centSum = amounts => amounts.reduce((sum, amount) => sum + Math.round(amount * 100), 0);
+
+test('same-container chooses one basis for the entire shipment', () => {
+  const first = containerItem('rmb', 100, { gross: 150, volume: 1 });
+  const second = containerItem('usd', 300, { gross: 350, volume: 4 });
+  const allocated = (a, b, basis) => d.calculateContainer(containerPlan([a, b], { basis }));
+  const shares = calculation => calculation.items.map(item => item.allocation.share);
+
+  for (const basis of ['auto', 'volume']) {
+    const byVolume = allocated(first, second, basis);
+    assert.equal(byVolume.basis, 'volume');
+    assert.deepEqual(shares(byVolume), [20, 80]);
+    const byGross = allocated(first, { ...second, volume: null }, basis);
+    assert.equal(byGross.basis, 'gross');
+    assert.deepEqual(shares(byGross), [30, 70]);
+    const byNet = allocated(first, { ...second, volume: null, gross: null }, basis);
+    assert.equal(byNet.basis, 'net');
+    assert.deepEqual(shares(byNet), [25, 75]);
+  }
+  assert.deepEqual(shares(allocated(first, second, 'net')), [25, 75]);
+  assert.deepEqual(shares(allocated(first, second, 'gross')), [30, 70]);
+  assert.throws(() => allocated(first, { ...second, gross: null }, 'gross'), /每条产品.*毛重/);
+  assert.throws(() => allocated(first, { ...second, values: { ...second.values, qty: null } }, 'net'), /每条产品.*净重/);
+  const manual = allocated({ ...first, share: 29 }, { ...second, share: 71 }, 'manual');
+  assert.equal(manual.basis, 'manual');
+  assert.deepEqual(shares(manual), [29, 71]);
+  assert.deepEqual(shares(allocated({ ...first, share: 0 }, { ...second, share: 100 }, 'manual')), [0, 100]);
+});
+
+test('same-container reconciles minor units, preserves line bounds and uses the existing calculation', () => {
+  // Independently rounding the low and high pools can lower the middle line at these totals.
+  const factory = { id: 'factory-1' };
+  const plan = containerPlan([
+    containerItem('rmb', 100, { factory, directSea: 1.005, directLocal: 2.04, directNote: 'Labeling' }),
+    containerItem('usd', 100, { directSea: -0.02 }),
+    containerItem('own', 100, { directLocal: 2.01, actualCost: 18 }),
+  ], { basis: 'net', sea: 0.01, seaMax: 0.02, local: 2.01 });
+  const before = structuredClone(plan);
+  const { items, totals } = d.calculateContainer(plan);
+  assert.deepEqual(plan, before);
+  assert.deepEqual(items[0].factory, factory);
+  assert.equal(items[0].directNote, 'Labeling');
+  assert.equal(items[0].allocation.directSea, 1.01);
+  for (const field of ['sea', 'seaMax', 'local', 'directSea', 'directLocal']) {
+    assert.equal(centSum(items.map(item => item.allocation[field])), Math.round(totals[field] * 100), field);
+  }
+  for (const item of items) {
+    const { values, allocation } = item;
+    assert.ok(allocation.sea <= allocation.seaMax);
+    assert.ok(values.sea <= values.seaMax);
+    for (const key of ['customer', 'customerTerm', 'place', 'etd', 'origin', 'destination', 'containerType']) {
+      assert.equal(values[key], plan[key]);
+    }
+    assert.equal(values.transportMode, '海运整柜');
+    assert.equal(Math.round(values.sea * 100), centSum([allocation.sea, allocation.directSea]));
+    assert.equal(Math.round(values.seaMax * 100), centSum([allocation.seaMax, allocation.directSea]));
+    assert.equal(Math.round(values.local * 100), centSum([allocation.local, allocation.directLocal]));
+    assert.deepEqual(item.result, d.calculate(values, item.mode));
+    assert.deepEqual(item.highFreightResult, d.calculate({ ...values, sea: values.seaMax }, item.mode));
+    assert.ok(item.profit >= item.highProfit);
+  }
+  near(items[2].profit, (items[2].result.unit - 18) * items[2].values.qty);
+  near(items[2].highProfit, (items[2].highFreightResult.unit - 18) * items[2].values.qty);
+  assert.equal(totals.qty, 300);
+  near(totals.revenue, items.reduce((sum, item) => sum + item.values.qty * item.values.sell, 0));
+  near(totals.profit, items.reduce((sum, item) => sum + item.profit, 0));
+  near(totals.highProfit, items.reduce((sum, item) => sum + item.highProfit, 0));
+  near(totals.margin, totals.profit / totals.revenue);
+  near(totals.highMargin, totals.highProfit / totals.revenue);
+});
+
+test('same-container previews valid allocations while product inputs are incomplete', () => {
+  const known = containerItem('rmb', 100, { gross: 120 });
+  const incomplete = containerItem('usd', null, { gross: 120, values: { product: '', qty: null } });
+  const plan = containerPlan([known, incomplete], { seaMax: undefined });
+  const { basis, items, totals } = d.calculateContainer(plan);
+  assert.equal(basis, 'gross');
+  assert.equal(totals.seaMax, totals.sea);
+  assert.ok(items[0].result);
+  assert.deepEqual(items[1].allocation, { share: 50, sea: 50, seaMax: 50, local: 25, directSea: 0, directLocal: 0 });
+  for (const key of ['result', 'highFreightResult', 'profit', 'highProfit']) assert.equal(items[1][key], null);
+  for (const key of ['profit', 'highProfit', 'margin', 'highMargin']) assert.equal(totals[key], null);
+  assert.equal(totals.qty, 100);
+  near(totals.revenue, known.values.qty * known.values.sell);
+
+  const own = containerItem('own', 100, { gross: 120 });
+  const missingCost = d.calculateContainer(containerPlan([known, own]));
+  assert.ok(missingCost.items[1].result);
+  assert.equal(missingCost.items[1].profit, null);
+  assert.equal(missingCost.totals.profit, null);
+  assert.equal(d.validateContainerPlan(containerPlan([own])).items[0].profit, null);
+  assert.ok(d.calculateContainer(containerPlan([{ ...own, actualCost: 0 }])).items[0].profit > 0);
+});
+
+test('same-container reports invalid input in Chinese and keeps compatible backups', () => {
+  const first = containerItem('usd', 100, { gross: 150, volume: 1, share: 30 });
+  const second = containerItem('usd', 300, { gross: 350, volume: 4, share: 70 });
+  const plan = containerPlan([first, second]);
+  assert.throws(() => d.calculateContainer({ ...plan, basis: '?' }), /分摊方式/);
+  assert.throws(() => d.calculateContainer({ ...plan, items: [] }), /产品明细/);
+  assert.throws(() => d.calculateContainer({ ...plan, sea: null }), /国际运费/);
+  assert.throws(() => d.calculateContainer({ ...plan, local: -1 }), /国内费用/);
+  assert.throws(() => d.calculateContainer({ ...plan, sea: 1.004, seaMax: 1.003 }), /最高国际运费不能低于/);
+  for (const [change, error] of [[{ volume: 0 }, /第 2 条产品.*体积/], [{ gross: '350' }, /毛重/], [{ share: 101 }, /分摊比例/],
+    [{ directLocal: -1 }, /直计国内费用/], [{ actualCost: Infinity }, /实际成本/]]) {
+    assert.throws(() => d.calculateContainer({ ...plan, items: [first, { ...second, ...change }] }), error);
+  }
+  for (const share of [null, 60]) {
+    assert.throws(() => d.calculateContainer({ ...plan, basis: 'manual', items: [first, { ...second, share }] }), /合计须为 100%/);
+  }
+  const refund = d.calculateContainer({ ...plan, sea: -1.33, seaMax: -0.13 });
+  assert.equal(centSum(refund.items.map(item => item.allocation.sea)), -133);
+  assert.equal(centSum(refund.items.map(item => item.allocation.seaMax)), -13);
+  const unnamed = { ...first, values: { ...first.values, product: ' ' } };
+  const invalid = { ...first, values: { ...first.values, sell: null } };
+  assert.ok(d.calculateContainer({ ...plan, items: [unnamed] }).items[0].result);
+  assert.throws(() => d.validateContainerPlan({ ...plan, items: [unnamed] }), /产品名称/);
+  assert.throws(() => d.validateContainerPlan({ ...plan, items: [invalid] }), /未填写完整或无效/);
+  assert.throws(() => d.validateContainerPlan({ ...plan, etd: '十二月' }), /ETD/);
+  const backup = { factories: [], freights: [], history: [] };
+  assert.equal(d.validateDatabase(backup), backup);
+  const withContainer = { ...backup, containers: [{ container: plan, date: '2026-11-25T03:00:00Z' }] };
+  assert.equal(d.validateDatabase(withContainer), withContainer);
+  assert.throws(() => d.validateDatabase({ ...backup, containers: null }), /同柜核算记录须为数组/);
+  assert.throws(() => d.validateDatabase({ ...backup, containers: [{ container: plan, date: 'invalid' }] }), /同柜核算第 1 条.*保存时间/);
+  assert.throws(() => d.validateDatabase({ ...backup, containers: [{ ...withContainer.containers[0], container: { ...plan, items: [invalid] } }] }), /同柜核算第 1 条.*未填写完整/);
+});
+
 test('credit rate table exactly matches original country/payment/period boundaries',()=>{
   const source=readFileSync(new URL('test/fixtures/credit-rates.js',import.meta.url),'utf8');
   const baseline=vm.runInNewContext(source+'; ({creditCountries,lookupCreditRate})',{Intl});

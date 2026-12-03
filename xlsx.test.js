@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inflateRawSync } from 'node:zlib';
 import { buildQuotationWorkbook } from './xlsx.js';
-import { calculate, defaults, samples } from './domain.js';
+import { calculate, calculateContainer, defaults, samples } from './domain.js';
 
 function unzip(buffer) {
   const entries = new Map();
@@ -135,6 +135,100 @@ test('multiple products share one quotation with the shortest factory validity',
   assert.match(quote, /L\/C at 90 days/);
   assert.ok(!quote.includes('Qty per FCL'));
   assert.ok(!quote.includes('Price basis'));
+});
+
+const container = {
+  basis: 'auto', customer: 'Polar Feed', customerTerm: 'CIF', place: 'Oslo',
+  sea: 1000, seaMax: 1200, local: 500,
+  items: [
+    { mode: 'usd', values: { ...defaults, ...samples.usd, credit: 0 }, factory: null, gross: 9000, volume: 20, directSea: 50, directNote: 'PRIVATE: dedicated ocean fee' },
+    { mode: 'own', values: { ...defaults, ...samples.own }, gross: 1100, volume: 2, actualCost: 15, directLocal: 80 },
+  ],
+};
+
+function containerWorkbook(containerAllocation, includeCosting = true) {
+  return unzip(buildQuotationWorkbook({
+    items: containerAllocation.items, containerAllocation, includeCosting,
+    generatedAt: new Date('2026-11-16T12:03:57Z'),
+  }).buffer);
+}
+
+function assertNumberCell(sheet, ref, value) {
+  const cell = sheet.match(new RegExp(`<c r="${ref}" s="[0-9]+"><v>([^<]+)</v></c>`));
+  assert.ok(cell, `${ref} must contain an exported numeric value`);
+  assert.ok(Math.abs(Number(cell[1]) - value) < 1e-9, `${ref} should be ${value}, got ${cell[1]}`);
+}
+
+test('same-container export includes a static allocation reconciliation and keeps per-product costing formulas', () => {
+  const calculated = calculateContainer(container);
+  const entries = containerWorkbook(calculated);
+  const book = entries.get('xl/workbook.xml');
+  assert.match(book, /name="Quotation".*name="Costing 1".*name="Costing 2".*name="Allocation \(Internal\)"/);
+  assert.match(entries.get('xl/_rels/workbook.xml.rels'), /Id="rId4"[^>]*Target="worksheets\/sheet4.xml"/);
+  assert.match(entries.get('[Content_Types].xml'), /PartName="\/xl\/worksheets\/sheet4.xml"/);
+
+  const quote = entries.get('xl/worksheets/sheet1.xml');
+  assert.match(quote, /CIF Oslo, BY SEA IN FCL/);
+  assert.match(quote, /listed product mix and quantities shipping in one container/);
+  assert.match(quote, /Any change to the mix or quantities requires reconfirmation of the quotation\./);
+  assert.match(quote, /<c r="F8" s="36"\/>/);
+  assert.doesNotMatch(quote, /PRIVATE|专属费用|整柜销售利润率/);
+  const costing = entries.get('xl/worksheets/sheet2.xml');
+  assert.match(costing, /修改后只重算本页/);
+  assert.match(costing, /未关联工厂报价/);
+  assert.match(costing, /<f>IF\(/);
+  assertNumberCell(costing, 'B23', 959.09);
+  assertNumberCell(costing, 'B24', 1140.91);
+  assertNumberCell(costing, 'B25', 454.55);
+
+  const allocation = entries.get('xl/worksheets/sheet4.xml');
+  assert.match(allocation, /导出时的静态快照/);
+  assert.match(allocation, /本页的分摊和合计不会更新/);
+  assert.match(allocation, /<c r="B3"[^>]*><is><t[^>]*>体积<\/t>/);
+  assert.match(allocation, /1\. Florfenicol-Sea FCL/);
+  assert.match(allocation, /2\. DCP/);
+  assert.match(allocation, /PRIVATE: dedicated ocean fee/);
+  assert.doesNotMatch(allocation, /<f>/);
+  const { totals } = calculated;
+  const values = {
+    B6: 8000, C6: 9000, D6: 20, E6: 20 / 22, E7: 2 / 22, B8: 9000, C8: 10100, D8: 22,
+    B11: 909.09, C11: 1090.91, D11: 454.55, E11: 50, F11: 0, G11: 196000,
+    H11: calculated.items[0].profit, I11: calculated.items[0].highProfit,
+    B12: 90.91, C12: 109.09, D12: 45.45, E12: 0, F12: 80, G12: 27500,
+    H12: calculated.items[1].profit, I12: calculated.items[1].highProfit,
+    B13: 1000, C13: 1200, D13: 500, E13: 50, F13: 80, G13: 223500,
+    H13: totals.profit, I13: totals.highProfit,
+    B14: 1050, C14: 1250, D14: 580, H15: totals.margin, I15: totals.highMargin,
+  };
+  for (const [ref, value] of Object.entries(values)) assertNumberCell(allocation, ref, value);
+});
+
+test('customer-only same-container export keeps the reconfirmation note and omits all internal data', () => {
+  const entries = containerWorkbook(calculateContainer(container), false);
+  const quote = entries.get('xl/worksheets/sheet1.xml');
+  assert.match(quote, /Any change to the mix or quantities requires reconfirmation of the quotation\./);
+  assert.match(quote, /The credit term validity is subject to Sinosure approval\./);
+  assert.deepEqual([...entries.keys()].filter(key => key.startsWith('xl/worksheets/')), ['xl/worksheets/sheet1.xml']);
+  assert.doesNotMatch([...entries.values()].join(''), /Allocation \(Internal\)|Costing \d|PRIVATE: dedicated ocean fee/);
+});
+
+test('allocation snapshot preserves a zero manual share and an unavailable own-factory profit', () => {
+  const calculated = calculateContainer({
+    ...container, basis: 'manual',
+    items: [
+      { ...container.items[0], gross: null, volume: null, share: 100 },
+      { ...container.items[1], share: 0, actualCost: null },
+    ],
+  });
+  const allocation = containerWorkbook(calculated).get('xl/worksheets/sheet4.xml');
+  assert.match(allocation, /<c r="B3"[^>]*><is><t[^>]*>手工比例<\/t>/);
+  assertNumberCell(allocation, 'E6', 1);
+  assertNumberCell(allocation, 'E7', 0);
+  assertNumberCell(allocation, 'F12', 80);
+  for (const ref of ['C6', 'D6', 'C8', 'D8', 'H12', 'I12', 'H13', 'I13', 'H15', 'I15']) {
+    assert.match(allocation, new RegExp(`<c r="${ref}"[^>]*><is><t[^>]*>—</t></is></c>`));
+  }
+  assert.match(allocation, /自有工厂产品需填写实际成本后才能计算利润/);
 });
 
 test('delivery term appends the English transport mode', () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { basic, costs, params, factoryFields, productFields, freightFields, validateDatabase, validateRecord, validateCalculation, calculate, lookupCreditRate, averageFreights, normalizeCas, normalizeFactoryDate, catalogProducts, extractHazard, englishText } from './domain.js';
+import { basic, costs, params, factoryFields, productFields, freightFields, validateDatabase, validateRecord, validateCalculation, calculate, calculateContainer, validateContainerPlan, lookupCreditRate, averageFreights, normalizeCas, normalizeFactoryDate, catalogProducts, extractHazard, englishText } from './domain.js';
 import { buildQuotationWorkbook } from './xlsx.js';
 
 const INCOTERMS = ['EXW', 'FCA', 'FOB', 'CFR', 'CIF'];
@@ -158,6 +158,20 @@ export function sanitizeQuoteRecords(output, raw) {
   });
 }
 
+const SHARED_WRITES = ['add', 'update', 'delete', 'import', 'saveSettings'];
+const CONTAINER_WRITES = ['containerSave', 'containerDelete'];
+
+function quotationFile(file) {
+  return {
+    filename: file.filename,
+    quoteNo: file.quoteNo,
+    mime: file.mime,
+    size: file.buffer.length,
+    base64: file.buffer.toString('base64'),
+    generatedAt: file.generatedAt,
+  };
+}
+
 export class QuoteWorkbench {
   constructor(storage, llm, defaultSelection, sync) {
     this.storage = storage;
@@ -169,14 +183,17 @@ export class QuoteWorkbench {
   async execute(input, signal) {
     if (!input || typeof input !== 'object') throw Error('操作参数必须是对象');
     const syncWrite = ['syncSetup', 'syncNow', 'syncResolve', 'syncAuth', 'syncLogout'].includes(input.action);
-    const write = ['add', 'update', 'delete', 'import', 'saveSettings'].includes(input.action);
-    if (!write && !syncWrite) return this.perform(input, signal);
-    const task = this.tail.then(async () => {
+    const sharedWrite = SHARED_WRITES.includes(input.action);
+    if (!sharedWrite && !syncWrite && !CONTAINER_WRITES.includes(input.action)) return this.perform(input, signal);
+    return this.enqueueWrite(async () => {
       const result = await this.perform(input, signal);
-      // 业务写入成功后，后台把受影响记录推到飞书；失败只标记待同步，绝不阻塞本地写入。
-      if (write && !['saveSettings'].includes(input.action) && this.sync) this.sync.schedulePush();
+      // 业务写入成功后，后台把受影响记录推到飞书；失败只标记待同步。
+      if (sharedWrite && input.action !== 'saveSettings' && this.sync) this.sync.schedulePush();
       return result;
     });
+  }
+  enqueueWrite(run) {
+    const task = this.tail.then(run);
     this.tail = task.catch(() => {});
     return task;
   }
@@ -243,7 +260,11 @@ export class QuoteWorkbench {
     const db = structuredClone(stored);
     if (db.settings === undefined) db.settings = null;
     if (db.products === undefined) db.products = [];
-    if (action === 'schema') return { basic, costs, params, factoryFields, freightFields, productFields, modes: ['rmb', 'usd', 'own'] };
+    if (db.containers === undefined) db.containers = [];
+    if (action === 'schema') return {
+      basic, costs, params, factoryFields, freightFields, productFields,
+      modes: ['rmb', 'usd', 'own'], containerBases: ['auto', 'net', 'gross', 'volume', 'manual'],
+    };
     if (action === 'list' || action === 'export') return db;
     if (action === 'settings') return { settings: db.settings, revision: db.revision, effective: this.effective(db.settings) };
     if (action === 'models') return this.listModels(db.settings);
@@ -253,6 +274,16 @@ export class QuoteWorkbench {
     if (action === 'calculate') {
       if (!validateCalculation(input.values, input.mode)) throw Error('核算数据不完整或超出有效范围');
       return { result: calculate(input.values, input.mode), highFreightResult: calculate({ ...input.values, sea: input.values.seaMax }, input.mode) };
+    }
+    if (action === 'containerCalculate') return calculateContainer(input.container);
+    if (action === 'containerQuotation') {
+      const result = validateContainerPlan(input.container);
+      if (!result.items[0].values.customer?.trim()) throw Error('请先填写客户名称再导出同柜报价单。');
+      return quotationFile(buildQuotationWorkbook({
+        items: result.items,
+        containerAllocation: result,
+        includeCosting: input.includeCosting !== false,
+      }));
     }
     if (action === 'quotation') {
       const rawItems = Array.isArray(input.items) && input.items.length
@@ -277,16 +308,7 @@ export class QuoteWorkbench {
       if (items.length > 1 && (!customer || items.some(item => String(item.values.customer ?? '').trim().toLowerCase() !== customer.toLowerCase()))) {
         throw Error('合并报价需选择同一客户的核算记录');
       }
-      const includeCosting = input.includeCosting !== false;
-      const file = buildQuotationWorkbook({ items, includeCosting });
-      return {
-        filename: file.filename,
-        quoteNo: file.quoteNo,
-        mime: file.mime,
-        size: file.buffer.length,
-        base64: file.buffer.toString('base64'),
-        generatedAt: file.generatedAt,
-      };
+      return quotationFile(buildQuotationWorkbook({ items, includeCosting: input.includeCosting !== false }));
     }
     if (action === 'syncStatus') {
       if (!this.sync) throw Error('同步服务未启用');
@@ -330,8 +352,27 @@ export class QuoteWorkbench {
       if (!this.sync) throw Error('同步服务未启用');
       return { kind: String(input.kind || 'factories'), records: await this.sync.sampleRemote(String(input.kind || 'factories'), Number(input.limit) || 2) };
     }
-    if (!['add', 'update', 'delete', 'import', 'saveSettings'].includes(action)) throw Error('未知操作');
+    if (!SHARED_WRITES.includes(action) && !CONTAINER_WRITES.includes(action)) throw Error('未知操作');
     if (input.revision !== stored.revision) throw Error('记录已更新，请刷新后重试，避免覆盖其他窗口的修改');
+    if (CONTAINER_WRITES.includes(action)) {
+      const index = db.containers.findIndex(row => row.id === input.id);
+      if ((action === 'containerDelete' || input.id != null) && index < 0) throw Error('同柜方案不存在，请刷新。');
+      if (action === 'containerDelete') {
+        db.containers.splice(index, 1);
+      } else {
+        const container = structuredClone(input.container);
+        const result = validateContainerPlan(container);
+        const previous = db.containers[index];
+        const date = new Date().toISOString();
+        const saved = { id: previous?.id ?? randomUUID(), date: previous?.date ?? date, container, result };
+        if (previous) db.containers[index] = { ...saved, updatedAt: date };
+        else db.containers.unshift(saved);
+      }
+      db.revision++;
+      if (this.storage.setContainers) return this.storage.setContainers(db.containers, db.revision);
+      await this.storage.set(db);
+      return db;
+    }
     if (action === 'saveSettings') {
       const settings = input.settings == null ? null : {
         provider: plainText(input.settings.provider, 100),
@@ -351,6 +392,10 @@ export class QuoteWorkbench {
     if (action === 'import') {
       validateDatabase(input.data);
       for (const key of ['factories', 'freights', 'history', 'products']) db[key] = (input.data[key] ?? []).map(row => ({ ...row, id: randomUUID() }));
+      db.containers = (input.data.containers ?? []).map(row => {
+        const next = structuredClone(row);
+        return { ...next, id: randomUUID(), result: validateContainerPlan(next.container) };
+      });
     } else {
       if (!['factories', 'freights', 'history', 'products'].includes(input.kind)) throw Error('请选择有效记录类型');
       if (action === 'update') {

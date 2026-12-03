@@ -100,7 +100,7 @@ const addDays = (value, days) => {
 };
 async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
   const driver = renderer(), requests = [], downloads = [], sessionValues = storedSession || new Map();
-  const memory = { revision: 7, factories: [], products: [], history: [], freights: [], ...copy(seed) };
+  const memory = { revision: 7, factories: [], products: [], history: [], freights: [], containers: [], ...copy(seed) };
   class FakeBlob {
     constructor(parts, options = {}) { this.parts = parts; this.type = options.type || ''; }
   }
@@ -126,8 +126,18 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
         assert.ok(parseResponses.length, 'AI parse must have an explicit fixture response');
         value = parseResponses.shift();
       }
-      else if (input.action === 'quotation') {
-        assert.ok(Array.isArray(input.items) && input.items.length, 'quotation must include item values');
+      else if (input.action === 'containerSave') {
+        assert.equal(input.revision, memory.revision);
+        const id = input.id || `container-${memory.revision}`;
+        const result = sandbox.testCalculateContainer(input.container);
+        const previous = memory.containers.find(row => row.id === id);
+        memory.containers = [{ id, date: previous?.date || '2026-11-25T00:00:00Z', container: input.container, result }, ...memory.containers.filter(row => row.id !== id)];
+        memory.revision++;
+        value = memory;
+      }
+      else if (input.action === 'quotation' || input.action === 'containerQuotation') {
+        const items = input.items ?? input.container?.items;
+        assert.ok(Array.isArray(items) && items.length, 'quotation must include item values');
         value = { filename: 'Quotation_Test.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', base64: 'ZmFrZS14bHN4' };
       }
       else if (['update', 'add', 'delete'].includes(input.action)) {
@@ -145,7 +155,7 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
       return { ok: true, json: async () => ({ value: response }) };
     },
   });
-  vm.runInContext(`${domainSource}\n${uiSource}\n;globalThis.testUI = createUI; globalThis.testCalculate = calculate;`, sandbox, { filename: 'quote-workbench-ui.vm.js' });
+  vm.runInContext(`${domainSource}\n${uiSource}\n;globalThis.testUI = createUI; globalThis.testCalculate = calculate; globalThis.testCalculateContainer = calculateContainer;`, sandbox, { filename: 'quote-workbench-ui.vm.js' });
   const createApp = () => sandbox.testUI(driver.React, { locale: { subscribe: () => () => {}, getSnapshot: () => 'zh-CN' } }, s => s, '').App;
   let App = createApp();
   driver.mount(App); await driver.flush(); t.after(() => driver.dispose());
@@ -181,6 +191,46 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
   };
   return api;
 }
+
+test('same-container entry falls back to weight, then recalculates by volume and saves the plan', async t => {
+  const values = { sell: 5, buy: 14, fx: 7, tax: 13, rebate: 13, transport: 0, credit: 0, interest: 0, months: 0 };
+  const history = ['Alpha', 'Beta'].map((product, index) => ({
+    id: `row-${index}`, date: '2026-11-25T00:00:00Z', mode: 'rmb',
+    values: { ...values, product, customer: 'ACME', customerTerm: 'CIF', place: 'Oslo', qty: index ? 4000 : 16000, sea: 999, seaMax: 999, local: 999 },
+  }));
+  const ui = await mount(t, { history });
+  const changeIn = async (name, value, index = 0) => {
+    const labels = all(ui.tree, node => node.type === 'label' && node.children.some(child => child?.type === 'span' && text(child) === name));
+    const field = one(all(labels[index], node => node.type === 'input' || node.type === 'select'), name);
+    await field.props.onChange({ target: { value: String(value) } });
+    await ui.flush();
+  };
+  const addFromHistory = async index => changeIn('由已保存记录带入', `history:row-${index}`, index);
+  const previewBasis = () => text(one(all(ui.tree, node => node.props.className === 'qw-container-basis'), 'computed allocation basis'));
+  await ui.click('同柜核算');
+  await changeIn('最低国际运费 USD/柜', 3000);
+  await changeIn('最高国际运费 USD/柜', 3600);
+  await changeIn('国内费用 RMB/柜', 2000);
+  await addFromHistory(0);
+  await ui.click('添加产品');
+  await addFromHistory(1);
+  await changeIn('体积 CBM（选填）', 15);
+  assert.match(previewBasis(), /按净重/);
+  await ui.click('保存方案');
+  assert.deepEqual(ui.memory.containers[0].result.items.map(item => item.values.sea).map(Number), [2400, 600]);
+  await changeIn('体积 CBM（选填）', 15, 1);
+  assert.match(previewBasis(), /按体积/);
+  await ui.click('更新方案');
+  assert.deepEqual(ui.memory.containers[0].result.items.map(item => item.values.sea).map(Number), [1500, 1500]);
+  await ui.click('输出同柜报价单');
+  assert.deepEqual(ui.downloads, ['Quotation_Test.xlsx']);
+  assert.equal(ui.requests.at(-1).container.items[0].values.sea, undefined);
+  await changeIn('由已保存记录带入', 'history:row-0', 1);
+  assert.match(previewBasis(), /按净重/, 'replacing a product clears that position’s old volume');
+  await ui.click('载入同柜样例');
+  assert.match(previewBasis(), /按净重/);
+  assert.equal(ui.memory.containers.length, 1, 'example only changes the current draft');
+});
 
 test('history selection merges same-customer products with their factory sources', async t => {
   const base = { qty: 1000, sell: 5, buy: 14, fx: 7, receive: 7, sea: 100, seaMax: 300, local: 0, tax: 13, rebate: 13, transport: 0, credit: 0, interest: 0, months: 0, customerTerm: 'CIF', place: 'Oslo' };

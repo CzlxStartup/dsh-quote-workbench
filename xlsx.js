@@ -339,7 +339,7 @@ ${validations}
   }
 }
 
-function quoteSheet({ items, quoteNo, generatedAt, dateText }) {
+function quoteSheet({ items, quoteNo, generatedAt, dateText, sameContainer }) {
   const sheet = new Sheet('Quotation');
   sheet.selected = true;
   sheet.landscape = true;
@@ -413,8 +413,9 @@ function quoteSheet({ items, quoteNo, generatedAt, dateText }) {
   sheet.merge(footer + 1, 1, footer + 1, 2, STYLE.metaLabel); sheet.cell(footer + 1, 1, 'Payment', STYLE.metaLabel);
   metaValue(footer + 1, 3, 8, payment);
   sheet.merge(footer + 2, 1, footer + 2, 2, STYLE.metaLabel); sheet.cell(footer + 2, 1, 'Notes', STYLE.metaLabel);
-  const notes = 'The credit term validity is subject to Sinosure approval.';
-  sheet.merge(footer + 2, 3, footer + 2, 8, STYLE.metaValue); sheet.cell(footer + 2, 3, notes, STYLE.metaValue);
+  const notes = ['The credit term validity is subject to Sinosure approval.'];
+  if (sameContainer) notes.push('This quotation is based on the listed product mix and quantities shipping in one container. Any change to the mix or quantities requires reconfirmation of the quotation.');
+  metaValue(footer + 2, 3, 8, notes.join('\n'));
 
   const rule = footer + 4;
   sheet.merge(rule, 1, rule, 8, STYLE.rule); sheet.blank(rule, 1, STYLE.rule);
@@ -424,14 +425,16 @@ function quoteSheet({ items, quoteNo, generatedAt, dateText }) {
   return sheet;
 }
 
-function costSheet({ mode, values, result, highFreightResult, factory, quoteNo, generatedAt, date, time, name = 'Costing (Internal)' }) {
+function costSheet({ mode, values, result, highFreightResult, factory, quoteNo, date, time, sameContainer, name = 'Costing (Internal)' }) {
   const sheet = new Sheet(name);
   sheet.landscape = true;
   sheet.widths = [27, 21, 19, 16, 16, 36];
   sheet.height(1, 34); sheet.height(2, 24); sheet.height(3, 24);
   sheet.merge(1, 1, 1, 6, STYLE.title); sheet.cell(1, 1, '成本核算与定价依据（内部）', STYLE.title);
   sheet.merge(2, 1, 2, 6, STYLE.note);
-  sheet.cell(2, 1, '根据工厂报价与最终定价生成。黄色单元格可编辑；修改数量、单价、费用或汇率后，下方公式会自动重算。', STYLE.note);
+  sheet.cell(2, 1, sameContainer
+    ? '黄色单元格可编辑，修改后只重算本页。初始运费和国内费用为本品费用；商品组合或数量变化时请在工作台重新分摊。'
+    : '根据工厂报价与最终定价生成。黄色单元格可编辑；修改数量、单价、费用或汇率后，下方公式会自动重算。', STYLE.note);
   sheet.cell(3, 1, '报价编号', STYLE.label); sheet.cell(3, 2, quoteNo, STYLE.text);
   sheet.cell(3, 3, '生成时间', STYLE.label); sheet.merge(3, 4, 3, 6, STYLE.text); sheet.cell(3, 4, `${date} ${time}`, STYLE.text);
 
@@ -546,7 +549,10 @@ function costSheet({ mode, values, result, highFreightResult, factory, quoteNo, 
     const profitLow = `(${revenue}-${insurance}-${creditFee}-${interestFee}-${lowLanded}*${r.qty})`;
     const profitHigh = `(${revenue}-${insurance}-${creditFee}-${interestFee}-${highLanded}*${r.qty})`;
     addition('预计利润', profitLow, profitHigh, result.profit, highFreightResult.profit, STYLE.formulaMoney, '销售收入 − 三项费用 − C&F 成本 × 数量。');
-    addition('采购成本利润率', `(${profitLow}/(${base}*${r.qty}))`, `(${profitHigh}/(${base}*${r.qty}))`, result.margin, highFreightResult.margin, STYLE.formulaPercent, '预计利润 ÷ 采购成本总额。');
+    const purchaseMargin = profit => sameContainer
+      ? `IF(${base}*${r.qty}=0,0,${profit}/(${base}*${r.qty}))`
+      : `(${profit}/(${base}*${r.qty}))`;
+    addition('采购成本利润率', purchaseMargin(profitLow), purchaseMargin(profitHigh), result.margin, highFreightResult.margin, STYLE.formulaPercent, '预计利润 ÷ 采购成本总额。');
     addition('人民币利润', `(${revenue}*${r.receive}-(${insurance}+${creditFee}+${interestFee})*${r.fx}-${lowLanded}*${r.fx}*${r.qty})`,
       `(${revenue}*${r.receive}-(${insurance}+${creditFee}+${interestFee})*${r.fx}-${highLanded}*${r.fx}*${r.qty})`,
       result.rmb, highFreightResult.rmb, STYLE.formulaRmb, '美元收入、费用和成本分别按收汇 / 成本汇率折算。');
@@ -571,6 +577,76 @@ function costSheet({ mode, values, result, highFreightResult, factory, quoteNo, 
   return sheet;
 }
 
+function allocationSheet({ basis, items, totals }) {
+  const sheet = new Sheet('Allocation (Internal)');
+  sheet.landscape = true;
+  sheet.widths = [31, 14, 14, 14, 14, 14, 15, 15, 15];
+  const band = (row, text, style, height) => {
+    sheet.height(row, height);
+    sheet.merge(row, 1, row, 9, style);
+    sheet.cell(row, 1, text, style);
+  };
+  const header = (row, labels) => {
+    sheet.height(row, 34);
+    labels.forEach((label, index) => sheet.cell(row, index + 1, label, STYLE.tableHead));
+  };
+  const productLabel = (item, index) => `${index + 1}. ${item.values.product}`;
+  const numericCells = (row, firstCol, values, styles) => {
+    values.forEach((value, index) => sheet.cell(row, firstCol + index, value ?? '—', styles[index]));
+  };
+
+  const basisLabels = { volume: '体积', gross: '毛重', net: '净重', manual: '手工比例' };
+  band(1, '同柜费用分摊（内部）', STYLE.title, 34);
+  band(2, '导出时的静态快照。编辑工作簿后，本页的分摊和合计不会更新。请在工作台重新核算并导出。', STYLE.note, 24);
+  sheet.cell(3, 1, '分摊依据', STYLE.label);
+  sheet.merge(3, 2, 3, 9, STYLE.text);
+  sheet.cell(3, 2, basisLabels[basis], STYLE.text);
+  header(5, ['产品', '净重 (kg)', '毛重 (kg)', '体积 (CBM)', '分摊比例', '专属费用说明']);
+  sheet.merge(5, 6, 5, 9, STYLE.tableHead);
+  items.forEach((item, index) => {
+    const row = 6 + index;
+    sheet.height(row, 34);
+    sheet.cell(row, 1, productLabel(item, index), STYLE.text);
+    numericCells(row, 2, [item.values.qty, item.gross, item.volume, item.allocation.share / 100],
+      [STYLE.formulaNum, STYLE.formulaNum, STYLE.formulaDecimal, STYLE.formulaPercent]);
+    sheet.merge(row, 6, row, 9, STYLE.text);
+    sheet.cell(row, 6, item.directNote || '—', STYLE.text);
+  });
+  const quantityRow = 6 + items.length;
+  const shipmentMeasure = key => items.every(item => Number.isFinite(item[key]))
+    ? items.reduce((sum, item) => sum + item[key], 0) : null;
+  sheet.cell(quantityRow, 1, '整柜合计', STYLE.totalLabel);
+  numericCells(quantityRow, 2, [totals.qty, shipmentMeasure('gross'), shipmentMeasure('volume')],
+    [STYLE.totalNum, STYLE.totalNum, STYLE.formulaDecimal]);
+
+  const feeHeader = quantityRow + 2;
+  header(feeHeader, ['产品', '共享海运低\n(USD)', '共享海运高\n(USD)', '共享国内费\n(RMB)', '专属海运费\n(USD)', '专属国内费\n(RMB)', '销售收入\n(USD)', '低运费利润\n(USD)', '高运费利润\n(USD)']);
+  const feeStyles = [STYLE.formulaMoney, STYLE.formulaMoney, STYLE.formulaRmb, STYLE.formulaMoney,
+    STYLE.formulaRmb, STYLE.formulaMoney, STYLE.formulaMoney, STYLE.formulaMoney];
+  items.forEach((item, index) => {
+    const row = feeHeader + 1 + index;
+    const { sea, seaMax, local, directSea, directLocal } = item.allocation;
+    sheet.height(row, 34);
+    sheet.cell(row, 1, productLabel(item, index), STYLE.text);
+    numericCells(row, 2, [sea, seaMax, local, directSea, directLocal, item.values.qty * item.values.sell, item.profit, item.highProfit], feeStyles);
+  });
+  const totalRow = feeHeader + 1 + items.length;
+  const { sea, seaMax, local, directSea, directLocal, revenue, profit, highProfit, margin, highMargin } = totals;
+  sheet.cell(totalRow, 1, '整柜合计', STYLE.totalLabel);
+  numericCells(totalRow, 2, [sea, seaMax, local, directSea, directLocal, revenue, profit, highProfit],
+    feeStyles.map(style => style === STYLE.formulaRmb ? STYLE.totalRmb : STYLE.totalMoney));
+  sheet.cell(totalRow + 1, 1, '整柜费用（共享 + 专属）', STYLE.totalLabel);
+  numericCells(totalRow + 1, 2, [sea + directSea, seaMax + directSea, local + directLocal],
+    [STYLE.totalMoney, STYLE.totalMoney, STYLE.totalRmb]);
+  sheet.merge(totalRow + 2, 1, totalRow + 2, 7, STYLE.totalLabel);
+  sheet.cell(totalRow + 2, 1, '整柜销售利润率（利润 ÷ 销售收入）', STYLE.totalLabel);
+  numericCells(totalRow + 2, 8, [margin, highMargin], [STYLE.totalPercent, STYLE.totalPercent]);
+  if (profit == null || highProfit == null) {
+    band(totalRow + 3, '整柜利润须有全部产品的利润。自有工厂产品需填写实际成本后才能计算利润。', STYLE.note, 22);
+  }
+  return sheet;
+}
+
 function workbook(sheets) {
   const sheetTags = sheets.map((sheet, index) => `<sheet name="${xml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('');
   const definedNames = sheets.map((sheet, index) => `<definedName name="_xlnm.Print_Area" localSheetId="${index}">'${xml(sheet.name)}'!$A$1:$${colName(sheet.maxCol())}$${sheet.maxRow()}</definedName>`).join('\n');
@@ -590,7 +666,8 @@ ${definedNames}
 /**
  * Build an editable quotation workbook. A single item creates the usual
  * Quotation + Costing (Internal) pair; multiple items share one Quotation page
- * and get one internal costing page per product.
+ * and get one internal costing page per product. Same-container quotations
+ * also include an allocation snapshot when internal costing is enabled.
  * @param {object} input
  * @param {Array<{mode:'rmb'|'usd'|'own', values:object, result:object, highFreightResult:object, factory?:object|null}>} [input.items]
  * @param {'rmb'|'usd'|'own'} [input.mode]
@@ -599,10 +676,13 @@ ${definedNames}
  * @param {object} [input.highFreightResult]
  * @param {object|null} [input.factory]
  * @param {Date} [input.generatedAt]
+ * @param {boolean} [input.includeCosting]
+ * @param {object} [input.containerAllocation] Result of calculateContainer for the quoted items.
  * @returns {{buffer: Buffer, filename: string, quoteNo: string, generatedAt: string, mime: string}}
  */
-export function buildQuotationWorkbook({ mode, values, result, highFreightResult, factory = null, items, generatedAt = new Date(), includeCosting = true }) {
+export function buildQuotationWorkbook({ mode, values, result, highFreightResult, factory = null, items, generatedAt = new Date(), includeCosting = true, containerAllocation }) {
   const list = Array.isArray(items) && items.length ? items : [{ mode, values, result, highFreightResult, factory }];
+  const sameContainer = Boolean(containerAllocation);
   for (const item of list) {
     if (!MODE_LABELS[item?.mode]) throw Error('未知核算模式');
     if (!item.values?.product || !Number.isFinite(item.values.qty) || item.values.qty <= 0) throw Error('请先填写产品名称和有效数量');
@@ -614,16 +694,17 @@ export function buildQuotationWorkbook({ mode, values, result, highFreightResult
   const time = `${parts.hour}:${parts.minute}`;
   const dateText = longDate(generatedAt);
   const quoteNo = `SA-${buyerCode(first.values.customer)}-${date.replaceAll('-', '')}`;
-  const quote = quoteSheet({ items: list, quoteNo, generatedAt, dateText });
+  const quote = quoteSheet({ items: list, quoteNo, generatedAt, dateText, sameContainer });
   const costs = includeCosting ? list.map((item, index) => costSheet({
     ...item,
     quoteNo,
-    generatedAt,
     date,
     time,
+    sameContainer,
     name: list.length === 1 ? 'Costing (Internal)' : `Costing ${index + 1}`,
   })) : [];
   const sheets = [quote, ...costs];
+  if (includeCosting && sameContainer) sheets.push(allocationSheet(containerAllocation));
   const sheetOverrides = sheets.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('\n');
   const sheetRels = sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join('\n');
   const worksheetFiles = Object.fromEntries(sheets.map((sheet, index) => [`xl/worksheets/sheet${index + 1}.xml`, sheet.xml()]));

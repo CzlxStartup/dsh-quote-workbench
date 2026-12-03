@@ -318,6 +318,63 @@ test('AI prompt requests English translation, CAS and quote date and sanitizes t
   assert.deepEqual((await service.execute({ action: 'schema' })).productFields.map(field => field[0]), ['name', 'cas', 'hazard', 'tax', 'rebate']);
 });
 
+function containerFixture() {
+  return {
+    basis: 'auto', customer: 'ACME', customerTerm: 'CIF', place: 'Oslo',
+    sea: 3000, seaMax: 3600, local: 2000,
+    items: [
+      { mode: 'rmb', values: { ...defaults, ...samples.rmb, product: 'A', qty: 16000 }, volume: 15 },
+      { mode: 'rmb', values: { ...defaults, ...samples.rmb, product: 'B', qty: 4000 }, directLocal: 800 },
+    ],
+  };
+}
+
+test('same-container actions persist one priced plan, protect its revision and restore from backup', async () => {
+  const service = fixture();
+  const container = containerFixture();
+  const result = await service.execute({ action: 'containerCalculate', container });
+  assert.equal(result.basis, 'net');
+  assert.deepEqual(result.items.map(item => item.values.sea), [2400, 600]);
+  assert.deepEqual(result.items.map(item => item.values.local), [1600, 1200]);
+  const saved = await service.execute({ action: 'containerSave', container, revision: 0 });
+  const [record] = saved.containers;
+  assert.equal(saved.history.length, 0);
+  assert.deepEqual(record.result, result);
+  await assert.rejects(service.execute({ action: 'containerDelete', id: record.id, revision: 0 }), /刷新/);
+  container.items[1].volume = 15;
+  const revised = await service.execute({ action: 'containerSave', id: record.id, container, revision: 1 });
+  assert.equal(revised.containers[0].id, record.id);
+  assert.equal(revised.containers[0].date, record.date);
+  assert.equal(revised.containers[0].result.basis, 'volume');
+  assert.deepEqual(revised.containers[0].result.items.map(item => item.values.sea), [1500, 1500]);
+  assert.notEqual(result.totals.profit, null);
+  const backup = await service.execute({ action: 'export' });
+  backup.containers[0].result.totals.profit = 1000000;
+  const restored = await service.execute({ action: 'import', data: backup, revision: 2 });
+  assert.notEqual(restored.containers[0].id, record.id);
+  assert.deepEqual(restored.containers[0].result, revised.containers[0].result);
+  const deleted = await service.execute({ action: 'containerDelete', id: restored.containers[0].id, revision: 3 });
+  assert.deepEqual(deleted.containers, []);
+});
+
+test('same-container preview allows missing price, while save and export require costed products', async () => {
+  const service = fixture();
+  const container = containerFixture();
+  container.items[0].values.buy = null;
+  const result = await service.execute({ action: 'containerCalculate', container });
+  assert.equal(result.items[0].allocation.sea, 2400);
+  assert.equal(result.items[0].result, null);
+  assert.equal(result.totals.profit, null);
+  await assert.rejects(service.execute({ action: 'containerSave', container, revision: 0 }));
+  await assert.rejects(service.execute({ action: 'containerQuotation', container }));
+  const valid = containerFixture();
+  await assert.rejects(service.execute({ action: 'containerQuotation', container: { ...valid, customer: '' } }), /客户/);
+  const file = await service.execute({ action: 'containerQuotation', container: valid, includeCosting: false });
+  assert.match(file.filename, /\.xlsx$/);
+  assert.equal(Buffer.from(file.base64, 'base64').length, file.size);
+  assert.equal((await service.execute({ action: 'list' })).revision, 0);
+});
+
 test('an unavailable parsing model tells the user where to change it', async () => {
   let data = { revision: 0, factories: [], freights: [], history: [], settings: { provider: 'test-provider', model: 'test-model' } };
   const llm = fakeLlm('', { prepareCall: async () => { throw Error('no adapter'); } });

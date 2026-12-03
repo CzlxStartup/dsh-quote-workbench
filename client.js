@@ -239,6 +239,141 @@ function validateCalculation(v, mode) {
   if (mode === 'own' && v.rebate - v.tax >= 100) return false; // 退税率不能达到 100% + 增值税率
   return true;
 }
+const containerBases = ['auto', 'net', 'gross', 'volume', 'manual'];
+const containerCommonFields = ['customer', 'customerTerm', 'place', 'etd', 'origin', 'destination', 'containerType'];
+
+function containerCents(amount, label, valid = nonnegative) {
+  if (!valid(amount)) throw new Error(`${label}须为有效金额，无费用填 0。`);
+  // Shift the decimal before rounding so amounts such as 1.005 round to 101 cents.
+  const [digits, exponent = '0'] = String(Math.abs(amount)).split('e');
+  const cents = Math.round(Number(`${digits}e${Number(exponent) + 2}`));
+  if (!Number.isSafeInteger(cents)) throw new Error(`${label}超出可核算范围。`);
+  return cents && amount < 0 ? -cents : cents;
+}
+
+function allocateCents(amount, weights, totalWeight) {
+  let cumulativeWeight = 0;
+  let previous = 0;
+  const magnitude = Math.abs(amount);
+  return weights.map((weight, index) => {
+    cumulativeWeight += weight;
+    const cumulative = index === weights.length - 1 ? magnitude : Math.round(magnitude * (cumulativeWeight / totalWeight));
+    const cents = cumulative - previous;
+    previous = cumulative;
+    return cents && amount < 0 ? -cents : cents;
+  });
+}
+
+/** Allocate common FCL costs and preview the existing calculations for each product. */
+function calculateContainer(container) {
+  if (!object(container)) throw new Error('同柜核算须为有效对象。');
+  const { items } = container;
+  let basis = container.basis ?? 'auto';
+  if (!containerBases.includes(basis)) throw new Error('请选择有效的同柜费用分摊方式。');
+  if (!Array.isArray(items) || !items.length) throw new Error('同柜核算至少需要一条产品明细。');
+  const seaMaxAmount = container.seaMax ?? container.sea;
+  const sea = containerCents(container.sea, '整柜国际运费', Number.isFinite);
+  const seaMax = containerCents(seaMaxAmount, '整柜最高国际运费', Number.isFinite);
+  const local = containerCents(container.local, '整柜国内费用');
+  if (seaMaxAmount < container.sea) throw new Error('整柜最高国际运费不能低于国际运费。');
+  if (!Number.isSafeInteger(seaMax - sea)) throw new Error('整柜国际运费差额超出可核算范围。');
+
+  const directFees = Array.from(items, (item, index) => {
+    const label = `第 ${index + 1} 条产品`;
+    if (!object(item) || !object(item.values) || !modes.includes(item.mode)) throw new Error(`${label}须包含有效核算模式和核算数据。`);
+    for (const [value, field] of [[item.values.qty, '净重（kg）'], [item.gross, '毛重（kg）'], [item.volume, '体积（CBM）']]) {
+      if (value != null && !positive(value)) throw new Error(`${label}的${field}须为正数。`);
+    }
+    if (item.share != null && !validRebate(item.share)) throw new Error(`${label}的手工分摊比例须为 0–100%。`);
+    if (item.actualCost != null && !nonnegative(item.actualCost)) throw new Error(`${label}的实际成本（USD/kg）须为非负数。`);
+    return {
+      sea: containerCents(item.directSea ?? 0, `${label}的直计国际运费`, item.mode === 'usd' ? Number.isFinite : nonnegative),
+      local: containerCents(item.directLocal ?? 0, `${label}的直计国内费用`),
+    };
+  });
+
+  if (basis === 'auto' || basis === 'volume') {
+    if (items.every(item => positive(item.volume))) basis = 'volume';
+    else if (items.every(item => positive(item.gross))) basis = 'gross';
+    else basis = 'net';
+  }
+  const weightFor = { net: item => item.values.qty, gross: item => item.gross, volume: item => item.volume, manual: item => item.share };
+  const weights = items.map(weightFor[basis]);
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  if (basis === 'manual') {
+    if (!weights.every(validRebate) || Math.abs(totalWeight - 100) > 1e-9) throw new Error('每条产品均须填写手工分摊比例，合计须为 100%。');
+  } else {
+    const label = { net: '净重（kg）', gross: '毛重（kg）', volume: '体积（CBM）' }[basis];
+    if (!weights.every(positive)) throw new Error(`按${label}分摊时，每条产品均须填写有效的${label}。`);
+    if (!Number.isFinite(totalWeight)) throw new Error(`分摊所用${label}合计超出可核算范围。`);
+  }
+
+  const seaByItem = allocateCents(sea, weights, totalWeight);
+  // Allocate the increase separately so a higher shipment quote never lowers an item's fee.
+  const seaIncreaseByItem = allocateCents(seaMax - sea, weights, totalWeight);
+  const localByItem = allocateCents(local, weights, totalWeight);
+  const common = Object.fromEntries(containerCommonFields.map(key => [key, container[key] ?? '']));
+  if (!Object.values(common).every(value => typeof value === 'string')) throw new Error('柜级客户、港口、柜型和交货信息须为文本。');
+  const calculated = items.map((item, index) => {
+    const low = seaByItem[index];
+    const high = low + seaIncreaseByItem[index];
+    const local = localByItem[index];
+    const direct = directFees[index];
+    const fees = [low + direct.sea, high + direct.sea, local + direct.local];
+    if (!fees.every(Number.isSafeInteger)) throw new Error(`第 ${index + 1} 条产品的费用合计超出可核算范围。`);
+    const allocation = {
+      share: basis === 'manual' ? item.share : weights[index] / totalWeight * 100,
+      sea: low / 100, seaMax: high / 100, local: local / 100,
+      directSea: direct.sea / 100, directLocal: direct.local / 100,
+    };
+    const values = {
+      ...item.values, ...common, transportMode: '海运整柜',
+      sea: fees[0] / 100, seaMax: fees[1] / 100, local: fees[2] / 100,
+    };
+    const valid = validateCalculation(values, item.mode);
+    const result = valid ? calculate(values, item.mode) : null;
+    const highFreightResult = valid ? calculate({ ...values, sea: values.seaMax }, item.mode) : null;
+    const profitFor = result => {
+      if (!result) return null;
+      if (item.mode !== 'own') return result.profit;
+      return item.actualCost == null ? null : (result.unit - item.actualCost) * values.qty;
+    };
+    return { ...item, values, result, highFreightResult, allocation, profit: profitFor(result), highProfit: profitFor(highFreightResult) };
+  });
+
+  const sum = toValue => calculated.reduce((total, item) => total + toValue(item), 0);
+  const directSea = directFees.reduce((total, fee) => total + fee.sea, 0);
+  const directLocal = directFees.reduce((total, fee) => total + fee.local, 0);
+  if (![directSea, directLocal].every(Number.isSafeInteger)) throw new Error('产品直计费用合计超出可核算范围。');
+  const qty = sum(({ values }) => values.qty ?? 0);
+  const revenue = sum(({ values }) => positive(values.qty) && nonnegative(values.sell) ? values.qty * values.sell : 0);
+  const complete = calculated.every(item => Number.isFinite(item.profit) && Number.isFinite(item.highProfit));
+  const profit = complete ? sum(item => item.profit) : null;
+  const highProfit = complete ? sum(item => item.highProfit) : null;
+  if (![qty, revenue, profit ?? 0, highProfit ?? 0].every(Number.isFinite)) throw new Error('同柜核算合计超出可核算范围。');
+  const totals = {
+    sea: sea / 100, seaMax: seaMax / 100, local: local / 100, directSea: directSea / 100, directLocal: directLocal / 100,
+    qty, revenue, profit, highProfit,
+    margin: complete && revenue > 0 ? profit / revenue : null,
+    highMargin: complete && revenue > 0 ? highProfit / revenue : null,
+  };
+  return { basis, items: calculated, totals };
+}
+
+/** History and quotation exports require every product to have a complete calculation. */
+function validateContainerPlan(container) {
+  const calculation = calculateContainer(container);
+  if (container.etd != null && container.etd !== '' && !englishText(container.etd)) throw new Error('ETD 只能输入英文字符、数字和标点。');
+  calculation.items.forEach((item, index) => {
+    const label = `第 ${index + 1} 条产品`;
+    if (!text(item.values.product)) throw new Error(`${label}须填写产品名称。`);
+    if (![item.result, item.highFreightResult].every(result => result && Object.values(result).every(Number.isFinite))) {
+      throw new Error(`${label}的数量、费用、汇率或费率未填写完整或无效。`);
+    }
+  });
+  return calculation;
+}
+
 function validDate(s) {
   if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
@@ -316,6 +451,17 @@ function validateDatabase(data) {
     data.products.forEach((r, i) => {
       try { validateRecord('products', r); }
       catch (e) { throw new Error(`产品目录第 ${i + 1} 条：${e.message}`); }
+    });
+  }
+  if (data.containers !== undefined) {
+    if (!Array.isArray(data.containers)) throw new Error('同柜核算记录须为数组。');
+    Array.from(data.containers).forEach((record, index) => {
+      try {
+        if (!object(record) || !text(record.date) || !Number.isFinite(Date.parse(record.date))) throw new Error('缺少有效保存时间。');
+        validateContainerPlan(record.container);
+      } catch (error) {
+        throw new Error(`同柜核算第 ${index + 1} 条：${error.message}`);
+      }
     });
   }
   return data;
@@ -427,7 +573,7 @@ function parseQuotes(raw) {
       validity:normalizeFactoryDate(explicit.validity) || String(explicit.validity ?? '').trim()};
   });
 }
-{normalizeCas,normalizeFactoryDate,localDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
+{normalizeCas,normalizeFactoryDate,localDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,calculateContainer,validateContainerPlan,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
 
  // Bundled with domain.js by build.mjs; React is provided by Harness.
 function createUI(React, ctx, t, css) {
@@ -470,7 +616,7 @@ function createUI(React, ctx, t, css) {
   }
   // Every unsaved page draft shares one session cache and expires five minutes after leaving the panel.
   const draftStorageKey = 'quote-workbench.drafts.v2', draftTtlMs = 5 * 60 * 1000;
-  const tabKeys = ['factory', 'calc', 'freight', 'history', 'products'];
+  const tabKeys = ['factory', 'calc', 'container', 'freight', 'history', 'products'];
   const TABLE_LABELS = { factories: '工厂报价', freights: '货代报价', history: '核算记录', products: '产品目录' };
   const FIELD_LABELS = { cas: 'CAS 号', quoteDate: '报价日期', quoteCountry: '报价国家', customer: '客户', product: '产品', sell: '对客单价', sea: '国际运费', local: '国内费用', agent: '货代名称', origin: '起运地', destination: '目的地', transportMode: '运输方式', price: '报价单价', tax: '增值税率', rebate: '退税率', hazard: '货物危险性', name: '产品名称', qty: '数量', mode: '核算方式' };
   const calcModes = ['rmb', 'usd', 'own'];
@@ -480,11 +626,53 @@ function createUI(React, ctx, t, css) {
     for (const mode of calcModes) { state.used[mode] = false; state.monthsManual[mode] = false; state.drafts[mode] = blankCalc(mode); state.sources[mode] = ''; }
     return state;
   }
+  const containerBasisLabels = { auto: '自动', net: '按净重', gross: '按毛重', volume: '按体积', manual: '按手工比例' };
+  const pickFields = (defs, ids) => ids.map(id => defs.find(([key]) => key === id)).filter(Boolean);
+  const containerFields = [
+    ...pickFields(basic, ['customer','customerTerm','place','etd']),
+    ...pickFields(freightFields, ['origin','destination','containerType']).map(def => def[0] === 'containerType' ? [def[0], def[1], ['', ...def[2]]] : def),
+    ['basis','公共费用分摊方式',Object.entries(containerBasisLabels)],
+    ['sea','最低国际运费 USD/柜','number'], ['seaMax','最高国际运费 USD/柜','number'], ['local','国内费用 RMB/柜','number'],
+  ];
+  const containerRowFields = [
+    ...pickFields(basic, ['product','cas','qty','sell']),
+    ['gross','毛重 kg','number'], ['volume','体积 CBM（选填）','number'], ['share','手工分摊比例 %','number'],
+    ['directSea','产品专属国际运费 USD','number'], ['directLocal','产品专属国内费用 RMB','number'],
+  ];
+  const containerItemCostFields = pickFields([...costs, ...basic, ...params], ['buy','fx','receive','tax','rebate','quoteCountry','creditMonths','creditPayment','transport','credit','interest','months']);
+  const containerChargeKeys = ['origin','destination','containerType','sea','local'];
+  const containerCommonKeys = ['customer','customerTerm','place','etd'];
+  let containerItemKey = 0;
+  function containerItem(item = {}) {
+    const mode = calcModes.includes(item.mode) ? item.mode : 'rmb';
+    const values = { ...blankCalc(mode), ...item.values };
+    for (const key of [...containerCommonKeys, 'transportMode','sea','seaMax','local']) delete values[key];
+    return { gross: null, volume: null, share: null, directSea: null, directLocal: null, directNote: '', actualCost: null, ...item, mode, values, draftKey: ++containerItemKey };
+  }
+  function containerDraft(form, id = null, dirty = false) {
+    return {
+      id: typeof id === 'string' ? id : null,
+      dirty,
+      form: { ...emptyForm(containerFields), basis: 'auto', ...form, items: form?.items?.length ? form.items.map(containerItem) : [containerItem()] },
+    };
+  }
+  function containerPayload(form) {
+    return { ...form, items: form.items.map(({ draftKey, monthsManual, ...item }) => ({ ...item, values: { ...item.values, cas: normalizeCas(item.values.cas) } })) };
+  }
+  const containerSample = {
+    basis: 'auto', customer: 'Sample Trading', customerTerm: 'CFR', place: 'Singapore',
+    origin: 'Qingdao', destination: 'Singapore', containerType: '40HQ', sea: 3000, seaMax: 3600, local: 4200,
+    items: [
+      { mode: 'usd', volume: 15, values: { product: 'Sample Alpha', qty: 16000, sell: 2.4, buy: 1.9, credit: 0 } },
+      { mode: 'usd', values: { product: 'Sample Beta', qty: 4000, sell: 5.2, buy: 4.3, credit: 0 } },
+    ],
+  };
   function blankDraft() {
     return {
       tab: 'factory',
       factory: { form: factoryForm(), raw: '', pending: [], index: 0, editing: null },
       calc: blankCalcCache(),
+      container: containerDraft(),
       freight: emptyForm(freightFields),
       product: { ...blankProduct },
       productEditing: null,
@@ -542,6 +730,9 @@ function createUI(React, ctx, t, css) {
       if (typeof calc.sources?.[mode] === 'string') empty.calc.sources[mode] = calc.sources[mode];
     }
 
+    if (isRecord(stored.container?.form) && Array.isArray(stored.container.form.items)) {
+      empty.container = containerDraft({ ...stored.container.form, items: stored.container.form.items.filter(isRecord) }, stored.container.id, stored.container.dirty === true);
+    }
     const freight = isRecord(stored.freight) ? stored.freight : {};
     empty.freight = { ...empty.freight, ...freight };
     if (!['海运整柜','海运拼箱','空运'].includes(empty.freight.transportMode)) empty.freight.transportMode = '海运整柜';
@@ -592,7 +783,7 @@ function createUI(React, ctx, t, css) {
   function Icon({ size = 20 }) {
     return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true }, h('rect', { x: 4, y: 2, width: 16, height: 20, rx: 3 }), h('path', { d: 'M8 7h8M8 11h3M8 16h4m-2-2v4m4-2h3' }));
   }
-  function CountrySelect({ value, disabled, onChange }) {
+  function CountrySelect({ value, disabled, onChange, menuId = 'qw-country-menu' }) {
     const [query, setQuery] = useState(null);
     const [open, setOpen] = useState(false);
     const [active, setActive] = useState(0);
@@ -614,7 +805,7 @@ function createUI(React, ctx, t, css) {
     }
     return h('div', { className: 'qw-country-select' },
       h('input', {
-        type: 'text', value: display, disabled, autoComplete: 'off', role: 'combobox', 'aria-expanded': open, 'aria-autocomplete': 'list', 'aria-controls': 'qw-country-menu',
+        type: 'text', value: display, disabled, autoComplete: 'off', role: 'combobox', 'aria-expanded': open, 'aria-autocomplete': 'list', 'aria-controls': menuId,
         placeholder: t('输入国家中文 / English / 代码'), 'aria-label': t('报价国家 / 地区'),
         onFocus: event => { setOpen(true); setActive(0); if (event.target.select) event.target.select(); },
         onClick: () => setOpen(true),
@@ -628,7 +819,7 @@ function createUI(React, ctx, t, css) {
         onKeyDown,
         onBlur: () => { setOpen(false); setQuery(null); },
       }),
-      open && h('div', { id: 'qw-country-menu', className: 'qw-country-menu', role: 'listbox', 'aria-label': t('报价国家 / 地区'), onMouseDown: event => event.stopPropagation(), onClick: event => event.stopPropagation() },
+      open && h('div', { id: menuId, className: 'qw-country-menu', role: 'listbox', 'aria-label': t('报价国家 / 地区'), onMouseDown: event => event.stopPropagation(), onClick: event => event.stopPropagation() },
         matches.length
           ? matches.map((row, index) => h('div', {
               key: row.code, role: 'option', 'aria-selected': row.code === value, className: `qw-country-option${index === active ? ' qw-active' : ''}`,
@@ -673,14 +864,14 @@ function createUI(React, ctx, t, css) {
       .sort((a, b) => a.rank - b.rank || a.product.name.localeCompare(b.product.name) || a.product.cas.localeCompare(b.product.cas))
       .slice(0, 8);
   }
-  function ProductSearch({ products, onSelect, invalid, label, ...input }) {
+  function ProductSearch({ products, onSelect, invalid, label, menuId = 'qw-product-suggestions', ...input }) {
     const [show, setShow] = useState(false);
     const [active, setActive] = useState(-1);
     const activeRef = useRef(null);
     const display = input.value;
     const matches = show && !input.disabled ? productSuggestions(products, display) : [];
     const expanded = show && !input.disabled && Boolean(productSearchKey(display));
-    const optionId = index => `qw-product-suggestion-${index}`;
+    const optionId = index => `${menuId === 'qw-product-suggestions' ? 'qw-product-suggestion' : `${menuId}-option`}-${index}`;
     useEffect(() => { activeRef.current?.scrollIntoView?.({ block: 'nearest' }); }, [active]);
     function close() { setShow(false); setActive(-1); }
     function choose(product) { close(); onSelect(product); }
@@ -698,7 +889,7 @@ function createUI(React, ctx, t, css) {
     return h('div', { className: 'qw-country-select' },
       h('input', { ...input, value: display, type: 'text', role: 'combobox', autoComplete: 'off', 'aria-label': t(label),
         'aria-invalid': invalid || undefined, 'aria-autocomplete': 'list', 'aria-expanded': expanded,
-        'aria-controls': expanded ? 'qw-product-suggestions' : undefined,
+        'aria-controls': expanded ? menuId : undefined,
         'aria-activedescendant': matches[active] ? optionId(active) : undefined,
         placeholder: t('输入产品名称搜索'), onFocus: () => setShow(true), onClick: () => setShow(true),
         onBlur: close,
@@ -706,16 +897,19 @@ function createUI(React, ctx, t, css) {
       expanded && h('div', { className: 'qw-country-menu qw-product-menu' },
         !matches.length && h('div', { className: 'qw-country-empty', role: 'status' }, t('未找到相似产品，可继续手动输入。')),
         matches.length > 0 && h('div', { className: 'qw-country-empty' }, t('↑↓ 选择 · Enter 确认')),
-        h('div', { id: 'qw-product-suggestions', role: 'listbox', 'aria-label': t('产品推荐') },
+        h('div', { id: menuId, role: 'listbox', 'aria-label': t('产品推荐') },
           matches.map(({ product, rank }, index) => h('div', { id: optionId(index), key: product.cas, role: 'option',
             ref: index === active ? activeRef : undefined, 'aria-selected': index === active,
             className: `qw-country-option qw-product-option${index === active ? ' qw-active' : ''}`,
             onMouseDown: event => event.preventDefault(), onClick: () => choose(product) },
           h('span', null, product.name), h('small', null, `CAS ${product.cas}${rank > 2 ? ` · ${t('相似')}` : ''}`))))));
   }
-  function Fields({ defs, value, onChange, disabled = [], hidden = [], labels = {}, wide = [], spans = {}, className, productLookup, signed = [] }) {
+  function Fields({ defs, value, onChange, disabled = [], hidden = [], labels = {}, wide = [], spans = {}, className, productLookup, countryMenuId, signed = [] }) {
     return h('div', { className: className ? `qw-grid ${className}` : 'qw-grid' }, defs.filter(([id]) => !hidden.includes(id)).map(([id, label, type]) => {
-      const options = Array.isArray(type) ? type.map(x => [x, t(x)]) : null;
+      const options = Array.isArray(type) ? type.map(option => {
+        const [key, text] = Array.isArray(option) ? option : [option, option];
+        return [key, t(text)];
+      }) : null;
       const props = { value: value[id] ?? '', disabled: disabled.includes(id), onChange: e => onChange(id, type === 'number' ? e.target.value === '' ? null : Number(e.target.value) : e.target.value) };
       const classes = [id === 'details' || id === 'quality' || wide.includes(id) ? 'qw-field-wide' : '', spans[id] ? `qw-span-${spans[id]}` : ''].filter(Boolean).join(' ');
       // 结构化单行文本只允许英文/数字/标点；工厂名称可含中文，明细/质量/粘贴原文不受限。
@@ -728,7 +922,7 @@ function createUI(React, ctx, t, css) {
       const control = id === 'product' && productLookup
         ? h(ProductSearch, { ...props, ...productLookup, invalid, label: labels[id] || label })
         : id === 'quoteCountry'
-        ? h(CountrySelect, { value: value[id] ?? '', disabled: disabled.includes(id), onChange: next => onChange(id, next) })
+        ? h(CountrySelect, { value: value[id] ?? '', disabled: disabled.includes(id), onChange: next => onChange(id, next), menuId: countryMenuId })
         : options
           ? h('select', props, options.map(([key, text]) => h('option', { key, value: key }, text)))
           : id === 'details' || id === 'quality'
@@ -744,6 +938,7 @@ function createUI(React, ctx, t, css) {
     const restored = restoredRef.current, calcCache = restored.calc;
     const [db, setDb] = useState(null), [tab, setTab] = useState(restored.tab), [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
     const [mode, setMode] = useState(restored.calc.mode), [v, setV] = useState(restored.calc.drafts[restored.calc.mode]);
+    const [containerState, setContainerState] = useState(restored.container);
     const [factory, setFactory] = useState(restored.factory.form), [freight, setFreight] = useState(restored.freight);
     const [raw, setRaw] = useState(restored.factory.raw), [pending, setPending] = useState(restored.factory.pending), [index, setIndex] = useState(restored.factory.index), [selected, setSelected] = useState(restored.selected), [selectedHistory, setSelectedHistory] = useState(restored.selectedHistory), [historySource, setHistorySource] = useState(restored.historySource), [source, setSource] = useState(restored.calc.sources[restored.calc.mode]);
     const [parseModel, setParseModel] = useState(null), [parsing, setParsing] = useState(false);
@@ -765,12 +960,12 @@ function createUI(React, ctx, t, css) {
         factory: { form: factory, raw, pending, index, editing },
         calc: calcCache,
         freight, product, productEditing, catalogSearch, historyFilter,
-        selected, selectedHistory, historySource,
+        selected, selectedHistory, historySource, container: containerState,
         savedAt: Date.now(),
       };
       draftSnapshot.current = draft;
       writeDraft(draft);
-    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource]);
+    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource, containerState]);
     // 离开工作台时刷新时间戳：之后 5 分钟内回来仍能恢复，超时才清空。
     useEffect(() => () => { if (draftSnapshot.current) writeDraft({ ...draftSnapshot.current, savedAt: Date.now() }); }, []);
     function casFields(old, value, key, scope) {
@@ -1338,9 +1533,310 @@ function createUI(React, ctx, t, css) {
         return { ...casFields(values, cas, 'product', 'calc'), product: name };
       });
     }
+    const containerHeadingRef = useRef(null);
+    const focusContainer = useRef(false);
+    useEffect(() => {
+      if (tab === 'container' && focusContainer.current) {
+        focusContainer.current = false;
+        containerHeadingRef.current?.focus();
+      }
+    }, [tab, containerState]);
+    function updateContainer(update) {
+      setContainerState(old => ({ ...old, dirty: true, form: update(old.form) }));
+    }
+    function updateContainerItem(key, update) {
+      updateContainer(form => ({ ...form, items: form.items.map(item => item.draftKey === key ? update(item) : item) }));
+    }
+    function changeContainer(key, value) {
+      updateContainer(form => ({
+        ...form, [key]: value,
+        ...(containerChargeKeys.includes(key) && value !== form[key] ? { freightSource: undefined } : {}),
+      }));
+    }
+    function chooseContainerFreight(rows, id) {
+      const row = rows.find(item => item.id === id);
+      if (!row) {
+        updateContainer(form => ({ ...form, freightSource: undefined }));
+        return;
+      }
+      updateContainer(form => ({ ...form, ...freightRoute(row), containerType: freightBasis(row), sea: row.sea, seaMax: row.sea, local: row.local, freightSource: row }));
+    }
+    function changeContainerMode(key, mode) {
+      updateContainerItem(key, item => {
+        if (item.mode === mode) return item;
+        const defaultsForMode = blankCalc(mode);
+        const values = { ...item.values, buy: null, fx: defaultsForMode.fx, receive: item.values.receive ?? defaultsForMode.receive };
+        return { ...item, mode, values, actualCost: null, factory: undefined };
+      });
+    }
+    function resetContainerProductCosts(item) {
+      return {
+        ...item, factory: undefined, gross: null, volume: null, share: null,
+        directSea: null, directLocal: null, directNote: '', actualCost: null,
+        values: { ...item.values, buy: null, qty: null, sell: null, tax: defaults.tax, rebate: defaults.rebate },
+      };
+    }
+    function newContainerIdentity(values, cas, name) {
+      const oldCas = normalizeCas(values.cas), newCas = normalizeCas(cas);
+      const oldName = values.product?.trim().toLowerCase(), newName = name?.trim().toLowerCase();
+      return Boolean((oldCas && oldCas !== newCas) || (oldName && oldName !== newName));
+    }
+    function setContainerProduct(item, cas, name) {
+      const key = normalizeCas(cas);
+      const product = key && products.find(row => normalizeCas(row.cas) === key);
+      const productName = name ?? product?.name ?? item.values.product;
+      const previous = newContainerIdentity(item.values, cas, productName) ? resetContainerProductCosts(item) : item;
+      const values = { ...previous.values, cas, product: productName };
+      if (Number.isFinite(product?.tax)) values.tax = product.tax;
+      if (Number.isFinite(product?.rebate)) values.rebate = product.rebate;
+      return { ...previous, values };
+    }
+    function changeContainerValue(key, field, value) {
+      updateContainerItem(key, item => {
+        if (field === 'cas') return setContainerProduct(item, value);
+        const values = { ...item.values, [field]: value };
+        if (field === 'product' && item.factory && value.trim().toLowerCase() !== item.values.product?.trim().toLowerCase()) {
+          const reset = resetContainerProductCosts(item);
+          return { ...reset, values: { ...reset.values, product: value } };
+        }
+        if (['quoteCountry','creditMonths','creditPayment'].includes(field)) values.credit = lookupCreditRate(values.quoteCountry, values.creditMonths, values.creditPayment)?.rate ?? null;
+        if (field === 'creditMonths' && !item.monthsManual && Number.isFinite(value)) values.months = value;
+        return { ...item, values, monthsManual: item.monthsManual || field === 'months' };
+      });
+    }
+    function chooseContainerProductSource(key, selection) {
+      const separator = selection.indexOf(':');
+      const source = selection.slice(0, separator), id = selection.slice(separator + 1);
+      if (source === 'factory') {
+        const factory = db?.factories.find(row => row.id === id && usableFactory(row));
+        if (!factory) return;
+        updateContainerItem(key, item => {
+          const mode = factory.currency === 'RMB' ? 'rmb' : 'usd';
+          const sameMode = item.mode === mode;
+          const cas = normalizeCas(factory.cas);
+          const previous = newContainerIdentity(item.values, cas, factory.name) ? resetContainerProductCosts(item) : item;
+          const quantity = factoryQuantityKg(factory.quantity, factory.unit);
+          const values = {
+            ...previous.values, product: factory.name, cas, qty: quantity ?? previous.values.qty,
+            buy: Number(factory.price) / (factory.unit === '吨' ? 1000 : 1),
+            fx: sameMode ? previous.values.fx : blankCalc(mode).fx,
+            tax: Number.isFinite(factory.tax) ? factory.tax : defaults.tax,
+            rebate: Number.isFinite(factory.rebate) ? factory.rebate : null,
+          };
+          return { ...previous, mode, values, factory, actualCost: null };
+        });
+      }
+      if (source === 'history') {
+        const row = db?.history.find(record => record.id === id);
+        if (!row) return;
+        const values = historyValues(row), factory = factoryForHistory(row) ?? undefined;
+        updateContainer(form => {
+          const common = Object.fromEntries(containerCommonKeys.map(field => [field, form[field] && form[field] !== '待确认' ? form[field] : values[field] || form[field]]));
+          const items = form.items.map(item => {
+            if (item.draftKey !== key) return item;
+            const previous = newContainerIdentity(item.values, values.cas, values.product) ? resetContainerProductCosts(item) : item;
+            return { ...containerItem({ ...previous, mode: row.mode, values, factory, actualCost: null, monthsManual: Number.isFinite(values.months) }), draftKey: key };
+          });
+          return { ...form, ...common, items };
+        });
+      }
+    }
+    function openContainer(row, duplicate = false, sample = false) {
+      if (!duplicate && row?.id && row.id === containerState.id) {
+        containerHeadingRef.current?.focus();
+        return;
+      }
+      if (containerState.dirty && !window.confirm(t('当前同柜草稿有未保存的修改。放弃修改并继续？'))) return;
+      focusContainer.current = true;
+      setContainerState(containerDraft(sample ? containerSample : row?.container, duplicate ? null : row?.id, duplicate || sample));
+      setError('');
+      setMessage(sample ? t('已载入同柜样例。') : duplicate ? t('已复制为新方案草稿。') : '');
+    }
+    async function saveContainer(container, id) {
+      const savedForm = containerState.form;
+      const previousIds = new Set(db.containers?.map(row => row.id));
+      const next = await api({ action: 'containerSave', container, revision: db.revision, ...(id ? { id } : {}) });
+      setDb(next);
+      const savedId = id ?? next.containers?.find(row => !previousIds.has(row.id))?.id;
+      if (savedId) setContainerState(old => ({ ...old, id: savedId, dirty: old.form !== savedForm }));
+      setMessage(t(id ? '已更新同柜方案。' : '已保存同柜方案。'));
+    }
+    function deleteContainer(row) {
+      if (!window.confirm(t('删除这条同柜方案？'))) return;
+      run(async () => {
+        const next = await api({ action: 'containerDelete', id: row.id, revision: db.revision });
+        setDb(next);
+        setContainerState(old => old.id === row.id ? { ...old, id: null } : old);
+        setMessage(t('已删除同柜方案。'));
+      });
+    }
+    function containerProductForm(item, index, basis, factories, history) {
+      const { draftKey: key, mode, values } = item;
+      const hidden = mode === 'own' ? ['buy','fx'] : mode === 'rmb' ? ['receive'] : ['tax','rebate'];
+      const productLookup = { products, menuId: `qw-container-product-${key}`, onSelect: row => updateContainerItem(key, old => setContainerProduct(old, normalizeCas(row.cas), row.name)) };
+      const rate = lookupCreditRate(values.quoteCountry, values.creditMonths, values.creditPayment);
+      const onRowChange = (field, value) => updateContainerItem(key, old => ({ ...old, [field]: value }));
+      const onValueChange = (field, value) => changeContainerValue(key, field, value);
+      return h('section', { key, className: 'qw-container-product' },
+        h('div', { className: 'qw-card-head' }, h('h3', null, `${t('产品')} ${index + 1}`),
+          button('移除产品', () => updateContainer(form => ({ ...form, items: form.items.filter(row => row.draftKey !== key) })), {
+            disabled: busy || containerState.form.items.length < 2, 'aria-label': `${t('移除产品')} ${index + 1}`,
+          })),
+        h('div', { className: 'qw-container-source-fields' },
+          h('label', null, h('span', null, t('核算方式')), h('select', { value: mode, onChange: e => changeContainerMode(key, e.target.value) },
+            calcModes.map(mode => h('option', { key: mode, value: mode }, t(modeLabels[mode]))))),
+          h('label', null, h('span', null, t('由已保存记录带入')), h('select', { value: '', onChange: e => chooseContainerProductSource(key, e.target.value), disabled: !factories.length && !history.length },
+            h('option', { value: '' }, t(factories.length || history.length ? '选择工厂报价或核算记录' : '暂无可带入的记录，可手动填写')),
+            factories.length > 0 && h('optgroup', { label: t('工厂报价') }, factories.map(row => h('option', { key: row.id, value: `factory:${row.id}` }, `${row.name} · ${row.factory || t('未填写工厂')} · ${row.price} ${row.currency}/${row.unit} · ${row.quoteDate || t('日期未记录')}`))),
+            history.length > 0 && h('optgroup', { label: t('核算记录') }, history.map(row => h('option', { key: row.id, value: `history:${row.id}` }, `${row.values.product} · ${row.values.customer || t('未填写客户')} · ${t(modeLabels[row.mode])} · ${timestamp(row.date)}`)))))),
+        item.factory && h('div', { className: 'qw-container-linked' }, note(`${t('工厂报价')} · ${item.factory.factory || item.factory.name || '—'}${item.factory.packing ? ` · ${item.factory.packing}` : ''}`),
+          button('解除工厂关联', () => onRowChange('factory', undefined))),
+        h(Fields, { defs: containerRowFields.slice(0, 4), value: values, onChange: onValueChange, labels: { qty: '净重 kg' }, productLookup }),
+        h(Fields, { defs: containerRowFields.slice(4), value: item, onChange: onRowChange,
+          hidden: basis !== 'manual' && item.share == null ? ['share'] : [], signed: mode === 'usd' ? ['directSea'] : [] }),
+        h('label', { className: 'qw-container-direct-note' }, h('span', null, t('专属费用备注')), h('input', { value: item.directNote ?? '', onChange: e => onRowChange('directNote', e.target.value) })),
+        h('details', { className: 'qw-container-cost-fields', open: true }, h('summary', null, t('采购、汇率与费率')),
+          h(Fields, { defs: containerItemCostFields, value: values, onChange: onValueChange, hidden, countryMenuId: `qw-container-country-${key}`,
+            labels: { buy: mode === 'rmb' ? '含税采购单价 RMB/kg' : '采购单价 USD/kg', fx: mode === 'rmb' ? '收汇汇率 RMB/USD' : '买汇 / 成本汇率 RMB/USD' } }),
+          mode === 'own' && h(Fields, { defs: [['actualCost','实际工厂成本 USD/kg（选填）','number']], value: item, onChange: onRowChange }),
+          note(rate ? `${rate.group} 类 · ${rate.period} · 表列 ${rate.rate.toFixed(3)}%` : t('选择国家、账期和付款方式可查信保费率，也可手动填写。')),
+          mode === 'own' && note(t('填写实际工厂成本后可计算该产品利润。'))));
+    }
+    const containerMoneyRange = (min, max) => Number.isFinite(min) && Number.isFinite(max) ? range(min, max) : fmt(min);
+    const containerPercentRange = (min, max) => Number.isFinite(min) && Number.isFinite(max) ? range(min, max, n => `${fmt(n * 100)}%`) : '—';
+    function containerMetrics(rows) {
+      return h('dl', { className: 'qw-container-metrics' }, rows.map(([label, value]) => h('div', { key: label }, h('dt', null, t(label)), h('dd', null, value))));
+    }
+    function containerItemResult(item, draftItem, index) {
+      const { allocation, values, mode, result, highFreightResult, profit, highProfit } = item;
+      const qty = values.qty;
+      const perKg = n => qty > 0 && Number.isFinite(n) ? n / qty : null;
+      const cfr = result?.landed ?? cfrCost(values, mode);
+      const highCfr = highFreightResult?.landed ?? cfrCost({ ...values, sea: values.seaMax }, mode);
+      const revenue = qty * values.sell;
+      const cost = profit == null ? null : revenue - profit;
+      const highCost = highProfit == null ? null : revenue - highProfit;
+      const salesMargin = amount => Number.isFinite(amount) && revenue > 0 ? amount / revenue : null;
+      const rows = [
+        ['公共国际运费 USD', containerMoneyRange(allocation.sea, allocation.seaMax)],
+        ['公共国内费用 RMB', fmt(allocation.local)],
+        ['专属国际 / 国内费用', `USD ${fmt(allocation.directSea)} / RMB ${fmt(allocation.directLocal)}`],
+        ['实际计入国际运费 USD/kg', containerMoneyRange(perKg(values.sea), perKg(values.seaMax))],
+        ['实际计入国内费用 RMB/kg', fmt(perKg(values.local))],
+        ...(mode === 'own' ? [
+          ['美元不含税倒推价 USD/kg', containerMoneyRange(result?.unit, highFreightResult?.unit)],
+          ['人民币含税倒推价 RMB/kg', containerMoneyRange(result?.rmb, highFreightResult?.rmb)],
+        ] : [['C&F 成本 USD/kg', containerMoneyRange(cfr, highCfr)]]),
+        ['总成本（含保险和利息）USD/kg', containerMoneyRange(perKg(cost), perKg(highCost))],
+        ['总成本（含保险和利息）USD', containerMoneyRange(cost, highCost)],
+        ['预计利润 USD/kg', containerMoneyRange(perKg(profit), perKg(highProfit))],
+        ['预计利润 USD', containerMoneyRange(profit, highProfit)],
+        ['销售利润率', containerPercentRange(salesMargin(profit), salesMargin(highProfit))],
+      ];
+      return h('section', { key: draftItem.draftKey, className: 'qw-container-result-item' },
+        h('div', { className: 'qw-card-head' }, h('h3', null, values.product?.trim() || `${t('产品')} ${index + 1}`),
+          h('span', { className: 'qw-badge' }, `${t('分摊')} ${fmt(allocation.share)}%`)),
+        containerMetrics(rows),
+        !result ? note(t('请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。')) : mode === 'own' && profit == null ? note(t('补填实际工厂成本后可显示总成本及利润。')) : null);
+    }
+    function pageContainer() {
+      const { form } = containerState;
+      const container = containerPayload(form);
+      const plans = db?.containers ?? [];
+      const id = !db || plans.some(row => row.id === containerState.id) ? containerState.id : null;
+      const factories = db?.factories.filter(usableFactory) ?? [];
+      const history = db?.history.filter(row => calcModes.includes(row.mode)) ?? [];
+      const freightChoices = db?.freights.filter(row => {
+        const { origin, destination } = freightRoute(row);
+        return row.transportMode === '海运整柜' && origin && destination && freightContainerTypes.includes(freightBasis(row)) && averageFreights([row]);
+      }) ?? [];
+      const freightId = form.freightSource?.id || '';
+      const freightFieldsToMatch = ['agent','valid','sea','local'];
+      const detachedFreight = form.freightSource && !freightChoices.some(row => row.id === freightId
+        && freightFieldsToMatch.every(field => row[field] === form.freightSource[field])
+        && freightBasis(row) === freightBasis(form.freightSource)
+        && ['origin','destination'].every(field => freightRoute(row)[field] === freightRoute(form.freightSource)[field]));
+      const freightValue = detachedFreight ? `snapshot:${freightId}` : freightId;
+      let result, issue;
+      try { result = calculateContainer(container); }
+      catch (error) { issue = error.message; }
+      const totals = result?.totals;
+      const missingResult = result?.items.findIndex(item => !item.result) ?? -1;
+      const missingName = form.items.findIndex(item => !item.values.product?.trim());
+      const invalidTextItem = form.items.findIndex(item => invalidText(basic, item.values).length > 0);
+      const badCommonText = !englishText(form.etd) || invalidText(containerFields, form).length > 0;
+      const saveIssue = !result ? issue || '请先补齐分摊所需数据。'
+        : missingName >= 0 ? `请填写产品 ${missingName + 1} 的名称。`
+          : missingResult >= 0 ? `请补齐产品 ${missingResult + 1} 的核算数据。`
+            : invalidTextItem >= 0 || badCommonText ? '请修改表单中的文本格式。' : '';
+      const exportIssue = saveIssue || (!form.customer?.trim() ? '请填写客户名称后输出报价单。' : '');
+      const basisHelp = form.basis === 'manual' ? '每个产品填写百分比，合计须为 100%。' : ['auto','volume'].includes(form.basis)
+        ? '所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。' : '';
+      const internationalBorne = ['FOB','FCA','EXW'].includes(form.customerTerm) && (form.sea > 0 || form.seaMax > 0 || form.items.some(item => item.directSea > 0));
+      const qtyComplete = form.items.every(item => Number.isFinite(item.values.qty) && item.values.qty > 0);
+      const salesComplete = qtyComplete && form.items.every(item => Number.isFinite(item.values.sell) && item.values.sell >= 0);
+      const totalCost = (value, profit) => Number.isFinite(value) && Number.isFinite(profit) ? value - profit : null;
+      return h('div', { className: 'qw-body qw-container-layout' },
+        h('section', { className: 'qw-card qw-form' },
+          h('div', { className: 'qw-card-head' }, h('h2', { ref: containerHeadingRef, tabIndex: -1 }, t('同柜核算')),
+            h('div', { className: 'qw-toolbar' }, button('载入同柜样例', () => openContainer(null, false, true)), button('新建方案', () => openContainer()))),
+          id && note(t('正在编辑已保存方案。')),
+          h('div', { className: 'qw-section' }, h('h3', null, t('客户与订舱信息')),
+            h(Fields, { defs: containerFields.slice(0, 4), value: form, onChange: changeContainer }),
+            h('label', { className: 'qw-container-freight-source' }, h('span', null, t('货代报价来源（选填）')),
+              h('select', { value: freightValue, onChange: e => { if (e.target.value !== freightValue) chooseContainerFreight(freightChoices, e.target.value); } },
+                h('option', { value: '' }, t(freightChoices.length ? '手动填写柜型、航线及费用' : '暂无有效整柜报价，可手动填写')),
+                detachedFreight && h('option', { value: freightValue }, `${form.freightSource.agent || t('原货代')} · ${t('已保存的报价快照')}`),
+                freightChoices.map(row => {
+                  const { origin, destination } = freightRoute(row);
+                  return h('option', { key: row.id, value: row.id }, `${row.agent} · ${origin} → ${destination} · ${freightBasis(row)} · USD ${fmt(row.sea)} / RMB ${fmt(row.local)} · ${t('有效至')} ${row.valid}`);
+                }))),
+            detachedFreight && note(t('当前方案保留此前带入的货代报价；可从列表改选有效报价。')),
+            h(Fields, { defs: containerFields.slice(4), value: form, onChange: changeContainer, signed: ['sea','seaMax'] }),
+            basisHelp && note(t(basisHelp)),
+            note(t('最高国际运费留空时按最低值计算，无柜级费用请填 0。')),
+            internationalBorne && h('p', { className: 'qw-container-issue' }, t('FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。')),
+            note(t('柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。'))),
+          h('div', { className: 'qw-section qw-container-products' },
+            form.items.map((item, index) => containerProductForm(item, index, form.basis, factories, history)),
+            button('添加产品', () => updateContainer(old => ({ ...old, items: [...old.items, containerItem()] })))),
+          h('div', { className: 'qw-form-foot' },
+            button(id ? '更新方案' : '保存方案', () => run(() => saveContainer(container, id)), { className: 'qw-primary', disabled: busy || !db || Boolean(saveIssue) }),
+            id && button('另存为新方案', () => run(() => saveContainer(container, null)), { disabled: busy || !db || Boolean(saveIssue) }),
+            note(t(!db ? '连接记录服务后可保存方案。' : saveIssue || '保存后可从右侧方案列表重新打开。')))),
+        h('aside', { className: 'qw-container-side' },
+          card('分摊与利润',
+            h('div', { className: 'qw-export-bar' },
+              button('输出同柜报价单', () => run(async () => downloadQuotation(await api({ action: 'containerQuotation', container, includeCosting }))), {
+                className: 'qw-primary qw-export-button', disabled: busy || Boolean(exportIssue),
+              }), costingOption(), note(t(exportIssue || '生成可编辑的英文 Excel 报价单。'))),
+            issue && h('p', { className: 'qw-container-issue', role: 'status' }, issue),
+            result && h('div', { className: 'qw-container-preview' },
+              h('div', { className: 'qw-container-basis' }, h('span', null, t('实际分摊方式')), h('strong', null, t(containerBasisLabels[result.basis])),
+                form.basis !== 'auto' && form.basis !== result.basis && h('span', null, t('已按可用数据切换'))),
+              containerMetrics([
+                ['柜级公共国际运费 USD', containerMoneyRange(totals.sea, totals.seaMax)],
+                ['柜级公共国内费用 RMB', fmt(totals.local)],
+                ['产品专属国际 / 国内费用合计', `USD ${fmt(totals.directSea)} / RMB ${fmt(totals.directLocal)}`],
+                ['总净重 kg', qtyComplete ? fmt(totals.qty) : '—'], ['销售总额 USD', salesComplete ? fmt(totals.revenue) : '—'],
+                ['整柜总成本（含保险和利息）USD', containerMoneyRange(totalCost(totals.revenue, totals.profit), totalCost(totals.revenue, totals.highProfit))],
+                ['整柜预计利润 USD', containerMoneyRange(totals.profit, totals.highProfit)],
+                ['整柜销售利润率', containerPercentRange(totals.margin, totals.highMargin)],
+              ]),
+              note(t('结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。')),
+              totals.profit == null && note(t('各产品均能计算利润后，显示整柜总成本及利润。')),
+              result.items.map((item, index) => containerItemResult(item, form.items[index], index)))),
+          card('已保存的同柜方案',
+            !plans.length && note(t(db ? '暂无已保存方案。' : '连接记录服务后可查看已保存方案。')),
+            plans.map(row => h('article', { className: 'qw-item', key: row.id },
+              h('div', { className: 'qw-item-main' }, h('h3', null, row.container.customer || t('未填写客户'), row.id === id && h('span', { className: 'qw-badge' }, t('当前方案'))),
+                h('p', { className: 'qw-item-meta' }, [row.container.origin, row.container.destination].filter(Boolean).join(' → '), ' · ', row.container.containerType || t('未填写柜型'), ' · ', timestamp(row.date)),
+                h('p', { className: 'qw-item-meta' }, row.container.items.map(item => item.values.product).filter(Boolean).join(' / '))),
+              h('div', { className: 'qw-item-actions' }, button('打开', () => openContainer(row)), button('复制', () => openContainer(row, true)), button('删除', () => deleteContainer(row))))))));
+    }
     function pageCalc() {
       const productLookup = { products, onSelect: selectCalcProduct };
-      const pick = (defs, ids) => ids.map(id => defs.find(([key]) => key === id)).filter(Boolean);
+      const pick = pickFields;
       const section = (title, ...children) => h('div', { className: 'qw-section' }, h('h3', null, t(title)), ...children);
       const productFields = pick([...basic, ...costs], ['product', 'cas', 'tax', 'rebate']);
       const factoryField = ['factory', '工厂', 'text'];
@@ -1402,7 +1898,8 @@ function createUI(React, ctx, t, css) {
             note('沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。'))));
     }
     let body;
-    if (!db) body = h('div', { className: 'qw-body qw-single' }, card('报价工作台', note('正在加载报价记录…')));
+    if (tab === 'container') body = pageContainer();
+    else if (!db) body = h('div', { className: 'qw-body qw-single' }, card('报价工作台', note('正在加载报价记录…')));
     else if (tab === 'factory') body = pageFactory();
     else if (tab === 'freight') body = pageFreight();
     else if (tab === 'history') body = pageHistory();
@@ -1421,7 +1918,7 @@ function createUI(React, ctx, t, css) {
           button('导出备份', () => run(exportBackup), { disabled: busy || !db }),
           button('导入备份', () => fileInput.current.click(), { disabled: busy || !db }),
           h('input', { ref: fileInput, hidden: true, type: 'file', accept: '.json,application/json', onChange: importBackup }))),
-      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
+      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
       (error || message) && h('div', { className: 'qw-alerts' }, error && h('p', { className: 'qw-error', role: 'alert' }, error), message && h('p', { className: 'qw-status', role: 'status' }, message)),
       sync?.conflicts?.length ? h('div', { className: 'qw-alerts' }, h('p', { className: 'qw-error', role: 'alert' }, t('检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：')),
         sync.conflicts.map(c => h('div', { key: `${c.kind}:${c.id}`, className: 'qw-conflict' },
@@ -1566,13 +2063,13 @@ function createUI(React, ctx, t, css) {
 }
 
  return { inject: ['slots', 'locale'], apply(ctx) {
- const zh = {"海运整柜":"海运整柜","海运拼箱":"海运拼箱","空运":"空运","铁路":"铁路","公路":"公路","快递":"快递","其他":"其他","CAS 号":"CAS 号","运输方式":"运输方式","产品 / 规格":"产品 / 规格","客户":"客户","报价国家 / 地区":"报价国家 / 地区","账期（月）":"账期（月）","信保付款方式":"信保付款方式","D/A 或 O/A":"D/A 或 O/A","数量 kg":"数量 kg","对客单价 USD/kg":"对客单价 USD/kg","待确认":"待确认","交货地点 / 港口":"交货地点 / 港口","ETD（预计开船日）":"ETD（预计开船日）","工厂采购单价":"工厂采购单价","买汇 / 成本汇率 RMB/USD":"买汇 / 成本汇率 RMB/USD","收汇汇率 RMB/USD":"收汇汇率 RMB/USD","国际运费 USD/票":"国际运费 USD/票","国内费用总额 RMB/票":"国内费用总额 RMB/票","增值税率 %":"增值税率 %","退税率 %":"退税率 %","运输保险费率 %":"运输保险费率 %","信用保险费率 %":"信用保险费率 %","年资金利率 %":"年资金利率 %","资金占用月数":"资金占用月数","报价日期":"报价日期","产品":"产品","含量 / 纯度":"含量 / 纯度","其他关键质量指标":"其他关键质量指标","货物危险性":"货物危险性","工厂":"工厂","报价明细":"报价明细","数量":"数量","报价有效期":"报价有效期","报价单价":"报价单价","币种":"币种","退税率 %（不退税填 0）":"退税率 %（不退税填 0）","计价单位":"计价单位","吨":"吨","公斤":"公斤","交货地点":"交货地点","装柜量 / 柜型":"装柜量 / 柜型","包装方式":"包装方式","交货期（含年份）":"交货期（含年份）","进仓费承担方":"进仓费承担方","我方":"我方","港杂费承担方":"港杂费承担方","产品名称":"产品名称","票":"票","否":"否","是":"是","货代名称":"货代名称","起运地":"起运地","目的地":"目的地","柜型":"柜型","询价数量":"询价数量","询价单位":"询价单位","是否抛货":"是否抛货","体积（CBM）":"体积（CBM）","有效期":"有效期","国内费用 RMB/票":"国内费用 RMB/票","最高国际运费 USD/票":"最高国际运费 USD/票","东帝汶":"东帝汶","荷属安地列斯群岛":"荷属安地列斯群岛","香港":"香港","澳门":"澳门","台湾":"台湾","巴勒斯坦":"巴勒斯坦","中国（买方/开证行参考）":"中国（买方/开证行参考）","塞卜泰（休达）":"塞卜泰（休达）","马约特岛":"马约特岛","加那利群岛":"加那利群岛","梅利利亚":"梅利利亚","博内尔":"博内尔","库腊索岛":"库腊索岛","萨巴":"萨巴","圣马丁岛":"圣马丁岛","盖比群岛":"盖比群岛","社会群岛":"社会群岛","土阿莫土群岛":"土阿莫土群岛","马恩岛":"马恩岛","诺曼底群岛":"诺曼底群岛","0–30 天":"0–30 天","31–60 天":"31–60 天","61–90 天":"61–90 天","91–180 天":"91–180 天","181 天–1 年":"181 天–1 年","1–2 年":"1–2 年","十":"十","天":"天","周":"周","个月":"个月","年":"年","记录必须是有效对象。":"记录必须是有效对象。","请填写产品名称和 CAS 号，格式如 67-68-5。":"请填写产品名称和 CAS 号，格式如 67-68-5。","货物危险性须为文本。":"货物危险性须为文本。","请填写 0–100 的增值税率。":"请填写 0–100 的增值税率。","请填写 0–100 的退税率。":"请填写 0–100 的退税率。","工厂报价须填写产品名称和有效正数价格。":"工厂报价须填写产品名称和有效正数价格。","工厂报价须确认币种和计价单位。":"工厂报价须确认币种和计价单位。","请填写 0–100 的退税率，不退税填 0。":"请填写 0–100 的退税率，不退税填 0。","货代报价须填写货代名称。":"货代报价须填写货代名称。","货代报价须分别填写起运地和目的地。":"货代报价须分别填写起运地和目的地。","货代报价须确认有效运输方式。":"货代报价须确认有效运输方式。","整柜报价须选择有效柜型。":"整柜报价须选择有效柜型。","拼箱或空运报价须填写询价数量。":"拼箱或空运报价须填写询价数量。","拼箱或空运报价须选择询价单位。":"拼箱或空运报价须选择询价单位。","拼箱报价须选择是否抛货。":"拼箱报价须选择是否抛货。","抛货报价须填写体积（CBM）。":"抛货报价须填写体积（CBM）。","货代报价须填写货代、路线和费用口径。":"货代报价须填写货代、路线和费用口径。","货代报价须填写有效日期（年-月-日）。":"货代报价须填写有效日期（年-月-日）。","运费和国内费用须为非负数，无费用填 0。":"运费和国内费用须为非负数，无费用填 0。","核算记录须包含有效模式、产品和核算数据。":"核算记录须包含有效模式、产品和核算数据。","核算记录中的数量、费用、汇率或退税率无效。":"核算记录中的数量、费用、汇率或退税率无效。","ETD 只能输入英文字符、数字和标点。":"ETD 只能输入英文字符、数字和标点。","核算记录缺少有效计算结果。":"核算记录缺少有效计算结果。","核算记录的最高运费计算结果无效。":"核算记录的最高运费计算结果无效。","核算记录缺少有效保存时间。":"核算记录缺少有效保存时间。","未知记录类型。":"未知记录类型。","备份必须是有效数据对象。":"备份必须是有效数据对象。","备份须包含工厂报价、货代报价和核算记录数组。":"备份须包含工厂报价、货代报价和核算记录数组。","工厂报价":"工厂报价","货代报价":"货代报价","核算记录":"核算记录","产品目录须为数组。":"产品目录须为数组。","非危险品":"非危险品","(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])":"(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])","不打托":"不打托","CAS号":"CAS号","交货期":"交货期","含量":"含量","纯度":"纯度","含量/纯度":"含量/纯度","质量指标":"质量指标","危险性":"危险性","危险品":"危险品","危险货物":"危险货物","危险品类别":"危险品类别","危险品等级":"危险品等级","危险货物类别":"危险货物类别","未记录":"未记录","人民币采购":"人民币采购","美元采购":"美元采购","自有工厂倒推":"自有工厂倒推","产品目录":"产品目录","报价国家":"报价国家","对客单价":"对客单价","国际运费":"国际运费","国内费用":"国内费用","增值税率":"增值税率","退税率":"退税率","核算方式":"核算方式","未知操作":"未知操作","仅支持更新工厂报价":"仅支持更新工厂报价","仅支持更新工厂报价或产品":"仅支持更新工厂报价或产品","报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。":"报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。","输入国家中文 / English / 代码":"输入国家中文 / English / 代码","没有匹配的国家 / 地区":"没有匹配的国家 / 地区","输入产品名称搜索":"输入产品名称搜索","未找到相似产品，可继续手动输入。":"未找到相似产品，可继续手动输入。","↑↓ 选择 · Enter 确认":"↑↓ 选择 · Enter 确认","产品推荐":"产品推荐","相似":"相似","ETD 只能输入英文字符、数字和标点":"ETD 只能输入英文字符、数字和标点","数量只能填写阿拉伯数字":"数量只能填写阿拉伯数字","不能包含中文":"不能包含中文","正在编辑已保存的报价。":"正在编辑已保存的报价。","已复制到新报价草稿，请确认后保存。":"已复制到新报价草稿，请确认后保存。","已保存。":"已保存。","同时导出内部成本页":"同时导出内部成本页","包含成本数据":"包含成本数据","请选择与当前采购币种及 CAS 相符的报价。":"请选择与当前采购币种及 CAS 相符的报价。","已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。":"已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。","删除这条记录？":"删除这条记录？","汇率":"汇率","采购单价":"采购单价","收汇汇率":"收汇汇率","最低国际运费":"最低国际运费","最高国际运费":"最高国际运费","FCA 成本 USD/kg":"FCA 成本 USD/kg","C&F 成本 USD/kg":"C&F 成本 USD/kg","C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。":"C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。","填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。":"填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。","盈亏平衡对客单价 USD/kg":"盈亏平衡对客单价 USD/kg","最高国际运费低于最低国际运费，请调整后才能保存。":"最高国际运费低于最低国际运费，请调整后才能保存。","人民币含税倒推价 RMB/kg":"人民币含税倒推价 RMB/kg","美元不含税倒推价 USD/kg":"美元不含税倒推价 USD/kg","按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。":"按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。","预计利润 USD":"预计利润 USD","采购成本利润率":"采购成本利润率","人民币利润 RMB":"人民币利润 RMB","运输保险 USD":"运输保险 USD","信用保险 USD":"信用保险 USD","资金占用 USD":"资金占用 USD","退税率不能达到 100% + 增值税率，请调整。":"退税率不能达到 100% + 增值税率，请调整。","最高国际运费不能低于最低国际运费，请调整。":"最高国际运费不能低于最低国际运费，请调整。","请补全数量、售价、汇率、费用和费率。无费用请填 0。":"请补全数量、售价、汇率、费用和费率。无费用请填 0。","请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。":"请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。","已复制到新核算草稿，请确认后保存。":"已复制到新核算草稿，请确认后保存。","数量只能填写阿拉伯数字。":"数量只能填写阿拉伯数字。","已覆盖原报价。":"已覆盖原报价。","已另存为新的报价。":"已另存为新的报价。","已覆盖原核算记录，核算页面已清空。":"已覆盖原核算记录，核算页面已清空。","已另存为新的核算记录，核算页面已清空。":"已另存为新的核算记录，核算页面已清空。","已保存，核算页面已清空。":"已保存，核算页面已清空。","报价工作台备份.json":"报价工作台备份.json","包含内部成本页":"包含内部成本页","仅含客户 Quotation 页":"仅含客户 Quotation 页","请先在 01 选择对应工厂报价":"请先在 01 选择对应工厂报价","请先勾选要合并的核算记录":"请先勾选要合并的核算记录","备份超过 10 MB":"备份超过 10 MB","导入将替换全部记录，请确认已备份。":"导入将替换全部记录，请确认已备份。","完整报价明细":"完整报价明细","暂无明细":"暂无明细","带入核算":"带入核算","编辑":"编辑","复制":"复制","删除":"删除","询价":"询价","口径未填写":"口径未填写","未匹配工厂":"未匹配工厂","地点未记录":"地点未记录","选择这条核算记录":"选择这条核算记录","选择":"选择","粘贴工厂报价":"粘贴工厂报价","已保存":"已保存","1390美金青岛，22t/20GP不打托，11月中交货":"1390美金青岛，22t/20GP不打托，11月中交货","原始报价 / Excel 表格":"原始报价 / Excel 表格","正在解析…":"正在解析…","AI 提取字段":"AI 提取字段","模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。":"模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。","规则提取":"规则提取","没有识别到报价，请先粘贴报价文本。":"没有识别到报价，请先粘贴报价文本。","正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。":"正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。","覆盖原报价":"覆盖原报价","确认并保存报价":"确认并保存报价","另存为新报价":"另存为新报价","取消编辑":"取消编辑","未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。":"未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。","已保存的工厂报价":"已保存的工厂报价","暂无工厂报价":"暂无工厂报价","该 CAS 号已在目录中。":"该 CAS 号已在目录中。","编辑产品":"编辑产品","新增产品":"新增产品","保存修改":"保存修改","保存产品":"保存产品","来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。":"来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。","货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。":"货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。","目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。":"目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。","搜索产品名称或 CAS":"搜索产品名称或 CAS","来自已保存报价":"来自已保存报价","带入工厂":"带入工厂","没有符合条件的产品。":"没有符合条件的产品。","新增货代报价":"新增货代报价","拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。":"拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。","整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。":"整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。","保存货代报价":"保存货代报价","货代报价比较":"货代报价比较","已选报价存在口径不一致、过期或数据不完整，无法计算均值。":"已选报价存在口径不一致、过期或数据不完整，无法计算均值。","国际运费 / 国内费用均值":"国际运费 / 国内费用均值","暂无货代报价":"暂无货代报价","勾选同一客户的核算记录后，可合并输出一张报价单。":"勾选同一客户的核算记录后，可合并输出一张报价单。","只能合并同一客户的记录；请检查所选记录的客户名称。":"只能合并同一客户的记录；请检查所选记录的客户名称。","CAS 关键词":"CAS 关键词","如 67-68 或 6768":"如 67-68 或 6768","按 CAS 筛选核算记录":"按 CAS 筛选核算记录","客户名称关键词":"客户名称关键词","如 STIM":"如 STIM","按客户名称筛选核算记录":"按客户名称筛选核算记录","清除筛选":"清除筛选","全选当前结果":"全选当前结果","清除选择":"清除选择","合并输出报价单":"合并输出报价单","没有符合 CAS 或客户名称关键词的核算记录。":"没有符合 CAS 或客户名称关键词的核算记录。","暂无核算记录":"暂无核算记录","资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。":"资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。","01 / 产品与报价":"01 / 产品与报价","02 / 成本与参数":"02 / 成本与参数","最低国际运费 USD/票":"最低国际运费 USD/票","国内费用填写我方承担的完整总额，避免重复计入货代报价。":"国内费用填写我方承担的完整总额，避免重复计入货代报价。","自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。":"自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。","01 / 选取工厂报价":"01 / 选取工厂报价","增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。":"增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。","选取工厂报价":"选取工厂报价","请选择已保存的工厂报价":"请选择已保存的工厂报价","暂无该 CAS 的可用工厂报价":"暂无该 CAS 的可用工厂报价","暂无可用的工厂报价":"暂无可用的工厂报价","未填写工厂":"未填写工厂","带入成本":"带入成本","02 / 工厂与运输成本":"02 / 工厂与运输成本","含税采购单价 RMB/kg":"含税采购单价 RMB/kg","采购单价 USD/kg":"采购单价 USD/kg","03 / 对客户报价":"03 / 对客户报价","04 / 其他费率、资金占用情况":"04 / 其他费率、资金占用情况","补全核算后可输出。":"补全核算后可输出。","请先填写产品名称。":"请先填写产品名称。","请先在 01 选择对应工厂报价。":"请先在 01 选择对应工厂报价。","生成英文 Quotation 和内部 Costing 工作表，可直接编辑。":"生成英文 Quotation 和内部 Costing 工作表，可直接编辑。","报价核算":"报价核算","载入 Excel 样例":"载入 Excel 样例","当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。":"当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。","选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。":"选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。","本次核算":"本次核算","输出报价单":"输出报价单","生成可编辑的英文 Excel 报价单":"生成可编辑的英文 Excel 报价单","正在编辑历史记录：可另存为新记录，或覆盖原记录。":"正在编辑历史记录：可另存为新记录，或覆盖原记录。","另存为新记录":"另存为新记录","保存本次核算":"保存本次核算","覆盖原记录":"覆盖原记录","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。":"沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。","报价工作台":"报价工作台","正在加载报价记录…":"正在加载报价记录…","采购 · 物流 · 利润":"采购 · 物流 · 利润","界面缩放":"界面缩放","缩小（Ctrl + -）":"缩小（Ctrl + -）","缩小":"缩小","恢复默认大小（Ctrl + 0）":"恢复默认大小（Ctrl + 0）","放大（Ctrl + =）":"放大（Ctrl + =）","放大":"放大","刷新记录":"刷新记录","同步飞书（有待同步）":"同步飞书（有待同步）","同步飞书":"同步飞书","导出备份":"导出备份","导入备份":"导入备份","检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：":"检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：","保留本地":"保留本地","采用远端":"采用远端","记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。":"记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。","配置已保存，但同步未就绪":"配置已保存，但同步未就绪","飞书同步设置已保存，并已检查/创建数据表。":"飞书同步设置已保存，并已检查/创建数据表。","已完成一次全量拉取与推送。":"已完成一次全量拉取与推送。","飞书账号授权成功。":"飞书账号授权成功。","已退出飞书账号授权。":"已退出飞书账号授权。","已保存，下一次解析立即生效。":"已保存，下一次解析立即生效。","AI 报价解析":"AI 报价解析","粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。":"粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。","解析模型":"解析模型","跟随 Harness 默认模型":"跟随 Harness 默认模型","保存":"保存","刷新模型列表":"刷新模型列表","飞书同步":"飞书同步","把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。":"把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。","飞书应用 App ID":"飞书应用 App ID","已保存，留空则不修改":"已保存，留空则不修改","飞书应用 App Secret":"飞书应用 App Secret","多维表格 app_token":"多维表格 app_token","多维表格 Base 的 app_token":"多维表格 Base 的 app_token","启用飞书同步":"启用飞书同步","个人账号授权":"个人账号授权","同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。":"同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。","当前已授权":"当前已授权","重新授权":"重新授权","退出授权":"退出授权","授权飞书账号":"授权飞书账号","或粘贴授权码":"或粘贴授权码","从回调地址粘贴 code 或整条 URL":"从回调地址粘贴 code 或整条 URL","提交授权码":"提交授权码","飞书同步已就绪。":"飞书同步已就绪。","飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。":"飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。","保存飞书设置":"保存飞书设置","立即同步":"立即同步","正在读取可用模型…":"正在读取可用模型…","当前生效":"当前生效","当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。":"当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。","没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。":"没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。"};
- const en = {"海运整柜":"海运整柜","海运拼箱":"海运拼箱","空运":"空运","铁路":"铁路","公路":"公路","快递":"快递","其他":"其他","CAS 号":"CAS 号","运输方式":"运输方式","产品 / 规格":"产品 / 规格","客户":"客户","报价国家 / 地区":"报价国家 / 地区","账期（月）":"账期（月）","信保付款方式":"信保付款方式","D/A 或 O/A":"D/A 或 O/A","数量 kg":"数量 kg","对客单价 USD/kg":"对客单价 USD/kg","待确认":"待确认","交货地点 / 港口":"交货地点 / 港口","ETD（预计开船日）":"ETD (estimated departure)","工厂采购单价":"工厂采购单价","买汇 / 成本汇率 RMB/USD":"买汇 / 成本汇率 RMB/USD","收汇汇率 RMB/USD":"收汇汇率 RMB/USD","国际运费 USD/票":"国际运费 USD/票","国内费用总额 RMB/票":"国内费用总额 RMB/票","增值税率 %":"增值税率 %","退税率 %":"退税率 %","运输保险费率 %":"运输保险费率 %","信用保险费率 %":"信用保险费率 %","年资金利率 %":"年资金利率 %","资金占用月数":"资金占用月数","报价日期":"报价日期","产品":"产品","含量 / 纯度":"Content / purity","其他关键质量指标":"Other key quality indicators","货物危险性":"货物危险性","工厂":"工厂","报价明细":"报价明细","数量":"数量","报价有效期":"报价有效期","报价单价":"报价单价","币种":"币种","退税率 %（不退税填 0）":"退税率 %（不退税填 0）","计价单位":"计价单位","吨":"吨","公斤":"公斤","交货地点":"交货地点","装柜量 / 柜型":"装柜量 / 柜型","包装方式":"包装方式","交货期（含年份）":"交货期（含年份）","进仓费承担方":"进仓费承担方","我方":"我方","港杂费承担方":"港杂费承担方","产品名称":"产品名称","票":"票","否":"否","是":"是","货代名称":"货代名称","起运地":"起运地","目的地":"目的地","柜型":"柜型","询价数量":"询价数量","询价单位":"询价单位","是否抛货":"是否抛货","体积（CBM）":"体积（CBM）","有效期":"有效期","国内费用 RMB/票":"国内费用 RMB/票","最高国际运费 USD/票":"最高国际运费 USD/票","东帝汶":"东帝汶","荷属安地列斯群岛":"荷属安地列斯群岛","香港":"香港","澳门":"澳门","台湾":"台湾","巴勒斯坦":"巴勒斯坦","中国（买方/开证行参考）":"中国（买方/开证行参考）","塞卜泰（休达）":"塞卜泰（休达）","马约特岛":"马约特岛","加那利群岛":"加那利群岛","梅利利亚":"梅利利亚","博内尔":"博内尔","库腊索岛":"库腊索岛","萨巴":"萨巴","圣马丁岛":"圣马丁岛","盖比群岛":"盖比群岛","社会群岛":"社会群岛","土阿莫土群岛":"土阿莫土群岛","马恩岛":"马恩岛","诺曼底群岛":"诺曼底群岛","0–30 天":"0–30 天","31–60 天":"31–60 天","61–90 天":"61–90 天","91–180 天":"91–180 天","181 天–1 年":"181 天–1 年","1–2 年":"1–2 年","十":"十","天":"天","周":"周","个月":"个月","年":"年","记录必须是有效对象。":"记录必须是有效对象。","请填写产品名称和 CAS 号，格式如 67-68-5。":"请填写产品名称和 CAS 号，格式如 67-68-5。","货物危险性须为文本。":"货物危险性须为文本。","请填写 0–100 的增值税率。":"请填写 0–100 的增值税率。","请填写 0–100 的退税率。":"请填写 0–100 的退税率。","工厂报价须填写产品名称和有效正数价格。":"工厂报价须填写产品名称和有效正数价格。","工厂报价须确认币种和计价单位。":"工厂报价须确认币种和计价单位。","请填写 0–100 的退税率，不退税填 0。":"请填写 0–100 的退税率，不退税填 0。","货代报价须填写货代名称。":"货代报价须填写货代名称。","货代报价须分别填写起运地和目的地。":"货代报价须分别填写起运地和目的地。","货代报价须确认有效运输方式。":"货代报价须确认有效运输方式。","整柜报价须选择有效柜型。":"整柜报价须选择有效柜型。","拼箱或空运报价须填写询价数量。":"拼箱或空运报价须填写询价数量。","拼箱或空运报价须选择询价单位。":"拼箱或空运报价须选择询价单位。","拼箱报价须选择是否抛货。":"拼箱报价须选择是否抛货。","抛货报价须填写体积（CBM）。":"抛货报价须填写体积（CBM）。","货代报价须填写货代、路线和费用口径。":"货代报价须填写货代、路线和费用口径。","货代报价须填写有效日期（年-月-日）。":"货代报价须填写有效日期（年-月-日）。","运费和国内费用须为非负数，无费用填 0。":"运费和国内费用须为非负数，无费用填 0。","核算记录须包含有效模式、产品和核算数据。":"核算记录须包含有效模式、产品和核算数据。","核算记录中的数量、费用、汇率或退税率无效。":"核算记录中的数量、费用、汇率或退税率无效。","ETD 只能输入英文字符、数字和标点。":"ETD accepts English letters, digits, spaces and punctuation only.","核算记录缺少有效计算结果。":"核算记录缺少有效计算结果。","核算记录的最高运费计算结果无效。":"核算记录的最高运费计算结果无效。","核算记录缺少有效保存时间。":"核算记录缺少有效保存时间。","未知记录类型。":"未知记录类型。","备份必须是有效数据对象。":"备份必须是有效数据对象。","备份须包含工厂报价、货代报价和核算记录数组。":"备份须包含工厂报价、货代报价和核算记录数组。","工厂报价":"Supplier quotes","货代报价":"Freight quotes","核算记录":"Calculation history","产品目录须为数组。":"产品目录须为数组。","非危险品":"非危险品","(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])":"(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])","不打托":"不打托","CAS号":"CAS号","交货期":"交货期","含量":"含量","纯度":"纯度","含量/纯度":"含量/纯度","质量指标":"质量指标","危险性":"危险性","危险品":"危险品","危险货物":"危险货物","危险品类别":"危险品类别","危险品等级":"危险品等级","危险货物类别":"危险货物类别","未记录":"未记录","人民币采购":"RMB procurement","美元采购":"USD procurement","自有工厂倒推":"Factory price reverse calculation","产品目录":"产品目录","报价国家":"报价国家","对客单价":"对客单价","国际运费":"国际运费","国内费用":"国内费用","增值税率":"增值税率","退税率":"退税率","核算方式":"核算方式","未知操作":"未知操作","仅支持更新工厂报价":"仅支持更新工厂报价","仅支持更新工厂报价或产品":"仅支持更新工厂报价或产品","报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。":"The quote workbench server is still running an older version. Fully quit and restart Harness, or re-enable the quote workbench plugin, then try again.","输入国家中文 / English / 代码":"输入国家中文 / English / 代码","没有匹配的国家 / 地区":"没有匹配的国家 / 地区","输入产品名称搜索":"Search by product name","未找到相似产品，可继续手动输入。":"No similar products. You can keep typing a custom name.","↑↓ 选择 · Enter 确认":"↑↓ Choose · Enter to confirm","产品推荐":"Product suggestions","相似":"Similar","ETD 只能输入英文字符、数字和标点":"ETD 只能输入英文字符、数字和标点","数量只能填写阿拉伯数字":"Quantity must be Arabic digits only","不能包含中文":"Chinese characters are not allowed","正在编辑已保存的报价。":"正在编辑已保存的报价。","已复制到新报价草稿，请确认后保存。":"Copied to a new quote draft. Review it before saving.","已保存。":"已保存。","同时导出内部成本页":"Also export internal costing sheets","包含成本数据":"Include costing data","请选择与当前采购币种及 CAS 相符的报价。":"请选择与当前采购币种及 CAS 相符的报价。","已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。":"Filled the quote price, rebate, product and CAS, plus quantity when the quote states it. Add the delivery place, freight and FX.","删除这条记录？":"删除这条记录？","汇率":"汇率","采购单价":"采购单价","收汇汇率":"收汇汇率","最低国际运费":"最低国际运费","最高国际运费":"最高国际运费","FCA 成本 USD/kg":"FCA 成本 USD/kg","C&F 成本 USD/kg":"C&F 成本 USD/kg","C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。":"C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。","填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。":"填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。","盈亏平衡对客单价 USD/kg":"盈亏平衡对客单价 USD/kg","最高国际运费低于最低国际运费，请调整后才能保存。":"最高国际运费低于最低国际运费，请调整后才能保存。","人民币含税倒推价 RMB/kg":"人民币含税倒推价 RMB/kg","美元不含税倒推价 USD/kg":"美元不含税倒推价 USD/kg","按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。":"按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。","预计利润 USD":"预计利润 USD","采购成本利润率":"采购成本利润率","人民币利润 RMB":"人民币利润 RMB","运输保险 USD":"运输保险 USD","信用保险 USD":"信用保险 USD","资金占用 USD":"资金占用 USD","退税率不能达到 100% + 增值税率，请调整。":"退税率不能达到 100% + 增值税率，请调整。","最高国际运费不能低于最低国际运费，请调整。":"最高国际运费不能低于最低国际运费，请调整。","请补全数量、售价、汇率、费用和费率。无费用请填 0。":"请补全数量、售价、汇率、费用和费率。无费用请填 0。","请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。":"请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。","已复制到新核算草稿，请确认后保存。":"Copied to a new calculation draft. Review it before saving.","数量只能填写阿拉伯数字。":"数量只能填写阿拉伯数字。","已覆盖原报价。":"已覆盖原报价。","已另存为新的报价。":"已另存为新的报价。","已覆盖原核算记录，核算页面已清空。":"已覆盖原核算记录，核算页面已清空。","已另存为新的核算记录，核算页面已清空。":"已另存为新的核算记录，核算页面已清空。","已保存，核算页面已清空。":"已保存，核算页面已清空。","报价工作台备份.json":"报价工作台备份.json","包含内部成本页":"包含内部成本页","仅含客户 Quotation 页":"仅含客户 Quotation 页","请先在 01 选择对应工厂报价":"请先在 01 选择对应工厂报价","请先勾选要合并的核算记录":"请先勾选要合并的核算记录","备份超过 10 MB":"备份超过 10 MB","导入将替换全部记录，请确认已备份。":"导入将替换全部记录，请确认已备份。","完整报价明细":"完整报价明细","暂无明细":"暂无明细","带入核算":"Use in calculation","编辑":"Edit","复制":"Copy","删除":"Delete","询价":"询价","口径未填写":"口径未填写","未匹配工厂":"No matching factory","地点未记录":"地点未记录","选择这条核算记录":"Select this calculation","选择":"Select","粘贴工厂报价":"粘贴工厂报价","已保存":"Saved","1390美金青岛，22t/20GP不打托，11月中交货":"1390美金青岛，22t/20GP不打托，11月中交货","原始报价 / Excel 表格":"原始报价 / Excel 表格","正在解析…":"Parsing…","AI 提取字段":"Extract with AI","模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。":"模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。","规则提取":"规则提取","没有识别到报价，请先粘贴报价文本。":"没有识别到报价，请先粘贴报价文本。","正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。":"正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。","覆盖原报价":"覆盖原报价","确认并保存报价":"确认并保存报价","另存为新报价":"另存为新报价","取消编辑":"取消编辑","未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。":"未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。","已保存的工厂报价":"已保存的工厂报价","暂无工厂报价":"暂无工厂报价","该 CAS 号已在目录中。":"该 CAS 号已在目录中。","编辑产品":"编辑产品","新增产品":"新增产品","保存修改":"保存修改","保存产品":"保存产品","来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。":"来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。","货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。":"货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。","目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。":"目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。","搜索产品名称或 CAS":"搜索产品名称或 CAS","来自已保存报价":"来自已保存报价","带入工厂":"带入工厂","没有符合条件的产品。":"没有符合条件的产品。","新增货代报价":"新增货代报价","拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。":"拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。","整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。":"整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。","保存货代报价":"保存货代报价","货代报价比较":"货代报价比较","已选报价存在口径不一致、过期或数据不完整，无法计算均值。":"已选报价存在口径不一致、过期或数据不完整，无法计算均值。","国际运费 / 国内费用均值":"国际运费 / 国内费用均值","暂无货代报价":"暂无货代报价","勾选同一客户的核算记录后，可合并输出一张报价单。":"Select calculations for the same customer to merge them into one quotation.","只能合并同一客户的记录；请检查所选记录的客户名称。":"Only calculations for the same customer can be merged. Check the selected customer names.","CAS 关键词":"CAS keyword","如 67-68 或 6768":"e.g. 67-68 or 6768","按 CAS 筛选核算记录":"Filter history by CAS","客户名称关键词":"Customer keyword","如 STIM":"e.g. STIM","按客户名称筛选核算记录":"Filter history by customer","清除筛选":"Clear filters","全选当前结果":"Select current results","清除选择":"Clear selection","合并输出报价单":"Merge quotation","没有符合 CAS 或客户名称关键词的核算记录。":"没有符合 CAS 或客户名称关键词的核算记录。","暂无核算记录":"暂无核算记录","资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。":"资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。","01 / 产品与报价":"01 / 产品与报价","02 / 成本与参数":"02 / 成本与参数","最低国际运费 USD/票":"最低国际运费 USD/票","国内费用填写我方承担的完整总额，避免重复计入货代报价。":"国内费用填写我方承担的完整总额，避免重复计入货代报价。","自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。":"自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。","01 / 选取工厂报价":"01 / 选取工厂报价","增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。":"增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。","选取工厂报价":"选取工厂报价","请选择已保存的工厂报价":"请选择已保存的工厂报价","暂无该 CAS 的可用工厂报价":"暂无该 CAS 的可用工厂报价","暂无可用的工厂报价":"暂无可用的工厂报价","未填写工厂":"未填写工厂","带入成本":"带入成本","02 / 工厂与运输成本":"02 / 工厂与运输成本","含税采购单价 RMB/kg":"含税采购单价 RMB/kg","采购单价 USD/kg":"采购单价 USD/kg","03 / 对客户报价":"03 / 对客户报价","04 / 其他费率、资金占用情况":"04 / 其他费率、资金占用情况","补全核算后可输出。":"补全核算后可输出。","请先填写产品名称。":"Enter a product name first.","请先在 01 选择对应工厂报价。":"Select the matching factory quote in step 01 first.","生成英文 Quotation 和内部 Costing 工作表，可直接编辑。":"Creates editable English Quotation and internal Costing sheets.","报价核算":"Quote calculation","载入 Excel 样例":"载入 Excel 样例","当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。":"当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。","选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。":"选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。","本次核算":"本次核算","输出报价单":"Export quotation","生成可编辑的英文 Excel 报价单":"Create an editable English Excel quotation","正在编辑历史记录：可另存为新记录，或覆盖原记录。":"正在编辑历史记录：可另存为新记录，或覆盖原记录。","另存为新记录":"另存为新记录","保存本次核算":"保存本次核算","覆盖原记录":"覆盖原记录","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。":"Same insurance, interest and reverse-calculation formulas as before; the workbook has editable English Quotation and internal Costing sheets.","报价工作台":"Quote workbench","正在加载报价记录…":"正在加载报价记录…","采购 · 物流 · 利润":"采购 · 物流 · 利润","界面缩放":"Interface zoom","缩小（Ctrl + -）":"Zoom out (Ctrl + -)","缩小":"Zoom out","恢复默认大小（Ctrl + 0）":"Reset size (Ctrl + 0)","放大（Ctrl + =）":"Zoom in (Ctrl + =)","放大":"Zoom in","刷新记录":"Refresh records","同步飞书（有待同步）":"同步飞书（有待同步）","同步飞书":"同步飞书","导出备份":"Export backup","导入备份":"Import backup","检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：":"检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：","保留本地":"保留本地","采用远端":"采用远端","记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。":"记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。","配置已保存，但同步未就绪":"配置已保存，但同步未就绪","飞书同步设置已保存，并已检查/创建数据表。":"飞书同步设置已保存，并已检查/创建数据表。","已完成一次全量拉取与推送。":"已完成一次全量拉取与推送。","飞书账号授权成功。":"飞书账号授权成功。","已退出飞书账号授权。":"已退出飞书账号授权。","已保存，下一次解析立即生效。":"Saved. The next parse uses it immediately.","AI 报价解析":"AI quote parsing","粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。":"粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。","解析模型":"Parsing model","跟随 Harness 默认模型":"Use the Harness default model","保存":"Save","刷新模型列表":"Refresh model list","飞书同步":"飞书同步","把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。":"把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。","飞书应用 App ID":"飞书应用 App ID","已保存，留空则不修改":"已保存，留空则不修改","飞书应用 App Secret":"飞书应用 App Secret","多维表格 app_token":"多维表格 app_token","多维表格 Base 的 app_token":"多维表格 Base 的 app_token","启用飞书同步":"启用飞书同步","个人账号授权":"个人账号授权","同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。":"同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。","当前已授权":"当前已授权","重新授权":"重新授权","退出授权":"退出授权","授权飞书账号":"授权飞书账号","或粘贴授权码":"或粘贴授权码","从回调地址粘贴 code 或整条 URL":"从回调地址粘贴 code 或整条 URL","提交授权码":"提交授权码","飞书同步已就绪。":"飞书同步已就绪。","飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。":"飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。","保存飞书设置":"保存飞书设置","立即同步":"立即同步","正在读取可用模型…":"Loading available models…","当前生效":"In effect","当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。":"当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。","没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。":"没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。","导出 Excel 报价单":"Export Excel quotation","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含「报价单」和「成本核算」两个可编辑工作表。":"Same insurance, interest and reverse-calculation formulas as before; the workbook has editable “Quotation” and “Costing” sheets."};
+ const zh = {"海运整柜":"海运整柜","海运拼箱":"海运拼箱","空运":"空运","铁路":"铁路","公路":"公路","快递":"快递","其他":"其他","CAS 号":"CAS 号","运输方式":"运输方式","产品 / 规格":"产品 / 规格","客户":"客户","报价国家 / 地区":"报价国家 / 地区","账期（月）":"账期（月）","信保付款方式":"信保付款方式","D/A 或 O/A":"D/A 或 O/A","数量 kg":"数量 kg","对客单价 USD/kg":"对客单价 USD/kg","待确认":"待确认","交货地点 / 港口":"交货地点 / 港口","ETD（预计开船日）":"ETD（预计开船日）","工厂采购单价":"工厂采购单价","买汇 / 成本汇率 RMB/USD":"买汇 / 成本汇率 RMB/USD","收汇汇率 RMB/USD":"收汇汇率 RMB/USD","国际运费 USD/票":"国际运费 USD/票","国内费用总额 RMB/票":"国内费用总额 RMB/票","增值税率 %":"增值税率 %","退税率 %":"退税率 %","运输保险费率 %":"运输保险费率 %","信用保险费率 %":"信用保险费率 %","年资金利率 %":"年资金利率 %","资金占用月数":"资金占用月数","报价日期":"报价日期","产品":"产品","含量 / 纯度":"含量 / 纯度","其他关键质量指标":"其他关键质量指标","货物危险性":"货物危险性","工厂":"工厂","报价明细":"报价明细","数量":"数量","报价有效期":"报价有效期","报价单价":"报价单价","币种":"币种","退税率 %（不退税填 0）":"退税率 %（不退税填 0）","计价单位":"计价单位","吨":"吨","公斤":"公斤","交货地点":"交货地点","装柜量 / 柜型":"装柜量 / 柜型","包装方式":"包装方式","交货期（含年份）":"交货期（含年份）","进仓费承担方":"进仓费承担方","我方":"我方","港杂费承担方":"港杂费承担方","产品名称":"产品名称","票":"票","否":"否","是":"是","货代名称":"货代名称","起运地":"起运地","目的地":"目的地","柜型":"柜型","询价数量":"询价数量","询价单位":"询价单位","是否抛货":"是否抛货","体积（CBM）":"体积（CBM）","有效期":"有效期","国内费用 RMB/票":"国内费用 RMB/票","最高国际运费 USD/票":"最高国际运费 USD/票","东帝汶":"东帝汶","荷属安地列斯群岛":"荷属安地列斯群岛","香港":"香港","澳门":"澳门","台湾":"台湾","巴勒斯坦":"巴勒斯坦","中国（买方/开证行参考）":"中国（买方/开证行参考）","塞卜泰（休达）":"塞卜泰（休达）","马约特岛":"马约特岛","加那利群岛":"加那利群岛","梅利利亚":"梅利利亚","博内尔":"博内尔","库腊索岛":"库腊索岛","萨巴":"萨巴","圣马丁岛":"圣马丁岛","盖比群岛":"盖比群岛","社会群岛":"社会群岛","土阿莫土群岛":"土阿莫土群岛","马恩岛":"马恩岛","诺曼底群岛":"诺曼底群岛","0–30 天":"0–30 天","31–60 天":"31–60 天","61–90 天":"61–90 天","91–180 天":"91–180 天","181 天–1 年":"181 天–1 年","1–2 年":"1–2 年","十":"十","天":"天","周":"周","个月":"个月","年":"年","同柜核算须为有效对象。":"同柜核算须为有效对象。","请选择有效的同柜费用分摊方式。":"请选择有效的同柜费用分摊方式。","同柜核算至少需要一条产品明细。":"同柜核算至少需要一条产品明细。","整柜国际运费":"整柜国际运费","整柜最高国际运费":"整柜最高国际运费","整柜国内费用":"整柜国内费用","整柜最高国际运费不能低于国际运费。":"整柜最高国际运费不能低于国际运费。","整柜国际运费差额超出可核算范围。":"整柜国际运费差额超出可核算范围。","净重（kg）":"净重（kg）","毛重（kg）":"毛重（kg）","每条产品均须填写手工分摊比例，合计须为 100%。":"每条产品均须填写手工分摊比例，合计须为 100%。","柜级客户、港口、柜型和交货信息须为文本。":"柜级客户、港口、柜型和交货信息须为文本。","产品直计费用合计超出可核算范围。":"产品直计费用合计超出可核算范围。","同柜核算合计超出可核算范围。":"同柜核算合计超出可核算范围。","ETD 只能输入英文字符、数字和标点。":"ETD 只能输入英文字符、数字和标点。","记录必须是有效对象。":"记录必须是有效对象。","请填写产品名称和 CAS 号，格式如 67-68-5。":"请填写产品名称和 CAS 号，格式如 67-68-5。","货物危险性须为文本。":"货物危险性须为文本。","请填写 0–100 的增值税率。":"请填写 0–100 的增值税率。","请填写 0–100 的退税率。":"请填写 0–100 的退税率。","工厂报价须填写产品名称和有效正数价格。":"工厂报价须填写产品名称和有效正数价格。","工厂报价须确认币种和计价单位。":"工厂报价须确认币种和计价单位。","请填写 0–100 的退税率，不退税填 0。":"请填写 0–100 的退税率，不退税填 0。","货代报价须填写货代名称。":"货代报价须填写货代名称。","货代报价须分别填写起运地和目的地。":"货代报价须分别填写起运地和目的地。","货代报价须确认有效运输方式。":"货代报价须确认有效运输方式。","整柜报价须选择有效柜型。":"整柜报价须选择有效柜型。","拼箱或空运报价须填写询价数量。":"拼箱或空运报价须填写询价数量。","拼箱或空运报价须选择询价单位。":"拼箱或空运报价须选择询价单位。","拼箱报价须选择是否抛货。":"拼箱报价须选择是否抛货。","抛货报价须填写体积（CBM）。":"抛货报价须填写体积（CBM）。","货代报价须填写货代、路线和费用口径。":"货代报价须填写货代、路线和费用口径。","货代报价须填写有效日期（年-月-日）。":"货代报价须填写有效日期（年-月-日）。","运费和国内费用须为非负数，无费用填 0。":"运费和国内费用须为非负数，无费用填 0。","核算记录须包含有效模式、产品和核算数据。":"核算记录须包含有效模式、产品和核算数据。","核算记录中的数量、费用、汇率或退税率无效。":"核算记录中的数量、费用、汇率或退税率无效。","核算记录缺少有效计算结果。":"核算记录缺少有效计算结果。","核算记录的最高运费计算结果无效。":"核算记录的最高运费计算结果无效。","核算记录缺少有效保存时间。":"核算记录缺少有效保存时间。","未知记录类型。":"未知记录类型。","备份必须是有效数据对象。":"备份必须是有效数据对象。","备份须包含工厂报价、货代报价和核算记录数组。":"备份须包含工厂报价、货代报价和核算记录数组。","工厂报价":"工厂报价","货代报价":"货代报价","核算记录":"核算记录","产品目录须为数组。":"产品目录须为数组。","同柜核算记录须为数组。":"同柜核算记录须为数组。","缺少有效保存时间。":"缺少有效保存时间。","非危险品":"非危险品","(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])":"(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])","不打托":"不打托","CAS号":"CAS号","交货期":"交货期","含量":"含量","纯度":"纯度","含量/纯度":"含量/纯度","质量指标":"质量指标","危险性":"危险性","危险品":"危险品","危险货物":"危险货物","危险品类别":"危险品类别","危险品等级":"危险品等级","危险货物类别":"危险货物类别","未记录":"未记录","人民币采购":"人民币采购","美元采购":"美元采购","自有工厂倒推":"自有工厂倒推","产品目录":"产品目录","报价国家":"报价国家","对客单价":"对客单价","国际运费":"国际运费","国内费用":"国内费用","增值税率":"增值税率","退税率":"退税率","核算方式":"核算方式","自动":"自动","按净重":"按净重","按毛重":"按毛重","按体积":"按体积","按手工比例":"按手工比例","公共费用分摊方式":"公共费用分摊方式","最低国际运费 USD/柜":"最低国际运费 USD/柜","最高国际运费 USD/柜":"最高国际运费 USD/柜","国内费用 RMB/柜":"国内费用 RMB/柜","毛重 kg":"毛重 kg","体积 CBM（选填）":"体积 CBM（选填）","手工分摊比例 %":"手工分摊比例 %","产品专属国际运费 USD":"产品专属国际运费 USD","产品专属国内费用 RMB":"产品专属国内费用 RMB","未知操作":"未知操作","仅支持更新工厂报价":"仅支持更新工厂报价","仅支持更新工厂报价或产品":"仅支持更新工厂报价或产品","报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。":"报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。","输入国家中文 / English / 代码":"输入国家中文 / English / 代码","没有匹配的国家 / 地区":"没有匹配的国家 / 地区","输入产品名称搜索":"输入产品名称搜索","未找到相似产品，可继续手动输入。":"未找到相似产品，可继续手动输入。","↑↓ 选择 · Enter 确认":"↑↓ 选择 · Enter 确认","产品推荐":"产品推荐","相似":"相似","ETD 只能输入英文字符、数字和标点":"ETD 只能输入英文字符、数字和标点","数量只能填写阿拉伯数字":"数量只能填写阿拉伯数字","不能包含中文":"不能包含中文","正在编辑已保存的报价。":"正在编辑已保存的报价。","已复制到新报价草稿，请确认后保存。":"已复制到新报价草稿，请确认后保存。","已保存。":"已保存。","同时导出内部成本页":"同时导出内部成本页","包含成本数据":"包含成本数据","请选择与当前采购币种及 CAS 相符的报价。":"请选择与当前采购币种及 CAS 相符的报价。","已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。":"已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。","删除这条记录？":"删除这条记录？","汇率":"汇率","采购单价":"采购单价","收汇汇率":"收汇汇率","最低国际运费":"最低国际运费","最高国际运费":"最高国际运费","FCA 成本 USD/kg":"FCA 成本 USD/kg","C&F 成本 USD/kg":"C&F 成本 USD/kg","C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。":"C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。","填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。":"填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。","盈亏平衡对客单价 USD/kg":"盈亏平衡对客单价 USD/kg","最高国际运费低于最低国际运费，请调整后才能保存。":"最高国际运费低于最低国际运费，请调整后才能保存。","人民币含税倒推价 RMB/kg":"人民币含税倒推价 RMB/kg","美元不含税倒推价 USD/kg":"美元不含税倒推价 USD/kg","按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。":"按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。","预计利润 USD":"预计利润 USD","采购成本利润率":"采购成本利润率","人民币利润 RMB":"人民币利润 RMB","运输保险 USD":"运输保险 USD","信用保险 USD":"信用保险 USD","资金占用 USD":"资金占用 USD","退税率不能达到 100% + 增值税率，请调整。":"退税率不能达到 100% + 增值税率，请调整。","最高国际运费不能低于最低国际运费，请调整。":"最高国际运费不能低于最低国际运费，请调整。","请补全数量、售价、汇率、费用和费率。无费用请填 0。":"请补全数量、售价、汇率、费用和费率。无费用请填 0。","请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。":"请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。","已复制到新核算草稿，请确认后保存。":"已复制到新核算草稿，请确认后保存。","数量只能填写阿拉伯数字。":"数量只能填写阿拉伯数字。","已覆盖原报价。":"已覆盖原报价。","已另存为新的报价。":"已另存为新的报价。","已覆盖原核算记录，核算页面已清空。":"已覆盖原核算记录，核算页面已清空。","已另存为新的核算记录，核算页面已清空。":"已另存为新的核算记录，核算页面已清空。","已保存，核算页面已清空。":"已保存，核算页面已清空。","报价工作台备份.json":"报价工作台备份.json","包含内部成本页":"包含内部成本页","仅含客户 Quotation 页":"仅含客户 Quotation 页","请先在 01 选择对应工厂报价":"请先在 01 选择对应工厂报价","请先勾选要合并的核算记录":"请先勾选要合并的核算记录","备份超过 10 MB":"备份超过 10 MB","导入将替换全部记录，请确认已备份。":"导入将替换全部记录，请确认已备份。","完整报价明细":"完整报价明细","暂无明细":"暂无明细","带入核算":"带入核算","编辑":"编辑","复制":"复制","删除":"删除","询价":"询价","口径未填写":"口径未填写","未匹配工厂":"未匹配工厂","地点未记录":"地点未记录","选择这条核算记录":"选择这条核算记录","选择":"选择","粘贴工厂报价":"粘贴工厂报价","已保存":"已保存","1390美金青岛，22t/20GP不打托，11月中交货":"1390美金青岛，22t/20GP不打托，11月中交货","原始报价 / Excel 表格":"原始报价 / Excel 表格","正在解析…":"正在解析…","AI 提取字段":"AI 提取字段","模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。":"模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。","规则提取":"规则提取","没有识别到报价，请先粘贴报价文本。":"没有识别到报价，请先粘贴报价文本。","正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。":"正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。","覆盖原报价":"覆盖原报价","确认并保存报价":"确认并保存报价","另存为新报价":"另存为新报价","取消编辑":"取消编辑","未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。":"未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。","已保存的工厂报价":"已保存的工厂报价","暂无工厂报价":"暂无工厂报价","该 CAS 号已在目录中。":"该 CAS 号已在目录中。","编辑产品":"编辑产品","新增产品":"新增产品","保存修改":"保存修改","保存产品":"保存产品","来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。":"来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。","货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。":"货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。","目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。":"目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。","搜索产品名称或 CAS":"搜索产品名称或 CAS","来自已保存报价":"来自已保存报价","带入工厂":"带入工厂","没有符合条件的产品。":"没有符合条件的产品。","新增货代报价":"新增货代报价","拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。":"拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。","整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。":"整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。","保存货代报价":"保存货代报价","货代报价比较":"货代报价比较","已选报价存在口径不一致、过期或数据不完整，无法计算均值。":"已选报价存在口径不一致、过期或数据不完整，无法计算均值。","国际运费 / 国内费用均值":"国际运费 / 国内费用均值","暂无货代报价":"暂无货代报价","勾选同一客户的核算记录后，可合并输出一张报价单。":"勾选同一客户的核算记录后，可合并输出一张报价单。","只能合并同一客户的记录；请检查所选记录的客户名称。":"只能合并同一客户的记录；请检查所选记录的客户名称。","CAS 关键词":"CAS 关键词","如 67-68 或 6768":"如 67-68 或 6768","按 CAS 筛选核算记录":"按 CAS 筛选核算记录","客户名称关键词":"客户名称关键词","如 STIM":"如 STIM","按客户名称筛选核算记录":"按客户名称筛选核算记录","清除筛选":"清除筛选","全选当前结果":"全选当前结果","清除选择":"清除选择","合并输出报价单":"合并输出报价单","没有符合 CAS 或客户名称关键词的核算记录。":"没有符合 CAS 或客户名称关键词的核算记录。","暂无核算记录":"暂无核算记录","当前同柜草稿有未保存的修改。放弃修改并继续？":"当前同柜草稿有未保存的修改。放弃修改并继续？","已载入同柜样例。":"已载入同柜样例。","已复制为新方案草稿。":"已复制为新方案草稿。","已更新同柜方案。":"已更新同柜方案。","已保存同柜方案。":"已保存同柜方案。","删除这条同柜方案？":"删除这条同柜方案？","已删除同柜方案。":"已删除同柜方案。","移除产品":"移除产品","由已保存记录带入":"由已保存记录带入","选择工厂报价或核算记录":"选择工厂报价或核算记录","暂无可带入的记录，可手动填写":"暂无可带入的记录，可手动填写","未填写工厂":"未填写工厂","日期未记录":"日期未记录","未填写客户":"未填写客户","解除工厂关联":"解除工厂关联","净重 kg":"净重 kg","专属费用备注":"专属费用备注","采购、汇率与费率":"采购、汇率与费率","含税采购单价 RMB/kg":"含税采购单价 RMB/kg","采购单价 USD/kg":"采购单价 USD/kg","实际工厂成本 USD/kg（选填）":"实际工厂成本 USD/kg（选填）","选择国家、账期和付款方式可查信保费率，也可手动填写。":"选择国家、账期和付款方式可查信保费率，也可手动填写。","填写实际工厂成本后可计算该产品利润。":"填写实际工厂成本后可计算该产品利润。","公共国际运费 USD":"公共国际运费 USD","公共国内费用 RMB":"公共国内费用 RMB","专属国际 / 国内费用":"专属国际 / 国内费用","实际计入国际运费 USD/kg":"实际计入国际运费 USD/kg","实际计入国内费用 RMB/kg":"实际计入国内费用 RMB/kg","总成本（含保险和利息）USD/kg":"总成本（含保险和利息）USD/kg","总成本（含保险和利息）USD":"总成本（含保险和利息）USD","预计利润 USD/kg":"预计利润 USD/kg","销售利润率":"销售利润率","分摊":"分摊","请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。":"请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。","补填实际工厂成本后可显示总成本及利润。":"补填实际工厂成本后可显示总成本及利润。","请先补齐分摊所需数据。":"请先补齐分摊所需数据。","请修改表单中的文本格式。":"请修改表单中的文本格式。","请填写客户名称后输出报价单。":"请填写客户名称后输出报价单。","每个产品填写百分比，合计须为 100%。":"每个产品填写百分比，合计须为 100%。","所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。":"所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。","同柜核算":"同柜核算","载入同柜样例":"载入同柜样例","新建方案":"新建方案","正在编辑已保存方案。":"正在编辑已保存方案。","客户与订舱信息":"客户与订舱信息","货代报价来源（选填）":"货代报价来源（选填）","手动填写柜型、航线及费用":"手动填写柜型、航线及费用","暂无有效整柜报价，可手动填写":"暂无有效整柜报价，可手动填写","原货代":"原货代","已保存的报价快照":"已保存的报价快照","有效至":"有效至","当前方案保留此前带入的货代报价；可从列表改选有效报价。":"当前方案保留此前带入的货代报价；可从列表改选有效报价。","最高国际运费留空时按最低值计算，无柜级费用请填 0。":"最高国际运费留空时按最低值计算，无柜级费用请填 0。","FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。":"FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。","柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。":"柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。","添加产品":"添加产品","更新方案":"更新方案","保存方案":"保存方案","另存为新方案":"另存为新方案","连接记录服务后可保存方案。":"连接记录服务后可保存方案。","保存后可从右侧方案列表重新打开。":"保存后可从右侧方案列表重新打开。","分摊与利润":"分摊与利润","输出同柜报价单":"输出同柜报价单","生成可编辑的英文 Excel 报价单。":"生成可编辑的英文 Excel 报价单。","实际分摊方式":"实际分摊方式","已按可用数据切换":"已按可用数据切换","柜级公共国际运费 USD":"柜级公共国际运费 USD","柜级公共国内费用 RMB":"柜级公共国内费用 RMB","产品专属国际 / 国内费用合计":"产品专属国际 / 国内费用合计","总净重 kg":"总净重 kg","销售总额 USD":"销售总额 USD","整柜总成本（含保险和利息）USD":"整柜总成本（含保险和利息）USD","整柜预计利润 USD":"整柜预计利润 USD","整柜销售利润率":"整柜销售利润率","结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。":"结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。","各产品均能计算利润后，显示整柜总成本及利润。":"各产品均能计算利润后，显示整柜总成本及利润。","已保存的同柜方案":"已保存的同柜方案","暂无已保存方案。":"暂无已保存方案。","连接记录服务后可查看已保存方案。":"连接记录服务后可查看已保存方案。","当前方案":"当前方案","未填写柜型":"未填写柜型","打开":"打开","资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。":"资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。","01 / 产品与报价":"01 / 产品与报价","02 / 成本与参数":"02 / 成本与参数","最低国际运费 USD/票":"最低国际运费 USD/票","国内费用填写我方承担的完整总额，避免重复计入货代报价。":"国内费用填写我方承担的完整总额，避免重复计入货代报价。","自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。":"自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。","01 / 选取工厂报价":"01 / 选取工厂报价","增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。":"增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。","选取工厂报价":"选取工厂报价","请选择已保存的工厂报价":"请选择已保存的工厂报价","暂无该 CAS 的可用工厂报价":"暂无该 CAS 的可用工厂报价","暂无可用的工厂报价":"暂无可用的工厂报价","带入成本":"带入成本","02 / 工厂与运输成本":"02 / 工厂与运输成本","03 / 对客户报价":"03 / 对客户报价","04 / 其他费率、资金占用情况":"04 / 其他费率、资金占用情况","补全核算后可输出。":"补全核算后可输出。","请先填写产品名称。":"请先填写产品名称。","请先在 01 选择对应工厂报价。":"请先在 01 选择对应工厂报价。","生成英文 Quotation 和内部 Costing 工作表，可直接编辑。":"生成英文 Quotation 和内部 Costing 工作表，可直接编辑。","报价核算":"报价核算","载入 Excel 样例":"载入 Excel 样例","当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。":"当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。","选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。":"选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。","本次核算":"本次核算","输出报价单":"输出报价单","生成可编辑的英文 Excel 报价单":"生成可编辑的英文 Excel 报价单","正在编辑历史记录：可另存为新记录，或覆盖原记录。":"正在编辑历史记录：可另存为新记录，或覆盖原记录。","另存为新记录":"另存为新记录","保存本次核算":"保存本次核算","覆盖原记录":"覆盖原记录","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。":"沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。","报价工作台":"报价工作台","正在加载报价记录…":"正在加载报价记录…","采购 · 物流 · 利润":"采购 · 物流 · 利润","界面缩放":"界面缩放","缩小（Ctrl + -）":"缩小（Ctrl + -）","缩小":"缩小","恢复默认大小（Ctrl + 0）":"恢复默认大小（Ctrl + 0）","放大（Ctrl + =）":"放大（Ctrl + =）","放大":"放大","刷新记录":"刷新记录","同步飞书（有待同步）":"同步飞书（有待同步）","同步飞书":"同步飞书","导出备份":"导出备份","导入备份":"导入备份","检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：":"检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：","保留本地":"保留本地","采用远端":"采用远端","记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。":"记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。","配置已保存，但同步未就绪":"配置已保存，但同步未就绪","飞书同步设置已保存，并已检查/创建数据表。":"飞书同步设置已保存，并已检查/创建数据表。","已完成一次全量拉取与推送。":"已完成一次全量拉取与推送。","飞书账号授权成功。":"飞书账号授权成功。","已退出飞书账号授权。":"已退出飞书账号授权。","已保存，下一次解析立即生效。":"已保存，下一次解析立即生效。","AI 报价解析":"AI 报价解析","粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。":"粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。","解析模型":"解析模型","跟随 Harness 默认模型":"跟随 Harness 默认模型","保存":"保存","刷新模型列表":"刷新模型列表","飞书同步":"飞书同步","把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。":"把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。","飞书应用 App ID":"飞书应用 App ID","已保存，留空则不修改":"已保存，留空则不修改","飞书应用 App Secret":"飞书应用 App Secret","多维表格 app_token":"多维表格 app_token","多维表格 Base 的 app_token":"多维表格 Base 的 app_token","启用飞书同步":"启用飞书同步","个人账号授权":"个人账号授权","同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。":"同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。","当前已授权":"当前已授权","重新授权":"重新授权","退出授权":"退出授权","授权飞书账号":"授权飞书账号","或粘贴授权码":"或粘贴授权码","从回调地址粘贴 code 或整条 URL":"从回调地址粘贴 code 或整条 URL","提交授权码":"提交授权码","飞书同步已就绪。":"飞书同步已就绪。","飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。":"飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。","保存飞书设置":"保存飞书设置","立即同步":"立即同步","正在读取可用模型…":"正在读取可用模型…","当前生效":"当前生效","当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。":"当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。","没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。":"没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。"};
+ const en = {"海运整柜":"海运整柜","海运拼箱":"海运拼箱","空运":"空运","铁路":"铁路","公路":"公路","快递":"快递","其他":"其他","CAS 号":"CAS 号","运输方式":"运输方式","产品 / 规格":"产品 / 规格","客户":"客户","报价国家 / 地区":"报价国家 / 地区","账期（月）":"账期（月）","信保付款方式":"信保付款方式","D/A 或 O/A":"D/A 或 O/A","数量 kg":"数量 kg","对客单价 USD/kg":"对客单价 USD/kg","待确认":"待确认","交货地点 / 港口":"交货地点 / 港口","ETD（预计开船日）":"ETD (estimated departure)","工厂采购单价":"工厂采购单价","买汇 / 成本汇率 RMB/USD":"买汇 / 成本汇率 RMB/USD","收汇汇率 RMB/USD":"收汇汇率 RMB/USD","国际运费 USD/票":"国际运费 USD/票","国内费用总额 RMB/票":"国内费用总额 RMB/票","增值税率 %":"增值税率 %","退税率 %":"退税率 %","运输保险费率 %":"运输保险费率 %","信用保险费率 %":"信用保险费率 %","年资金利率 %":"年资金利率 %","资金占用月数":"资金占用月数","报价日期":"报价日期","产品":"产品","含量 / 纯度":"Content / purity","其他关键质量指标":"Other key quality indicators","货物危险性":"货物危险性","工厂":"工厂","报价明细":"报价明细","数量":"数量","报价有效期":"报价有效期","报价单价":"报价单价","币种":"币种","退税率 %（不退税填 0）":"退税率 %（不退税填 0）","计价单位":"计价单位","吨":"吨","公斤":"公斤","交货地点":"交货地点","装柜量 / 柜型":"装柜量 / 柜型","包装方式":"包装方式","交货期（含年份）":"交货期（含年份）","进仓费承担方":"进仓费承担方","我方":"我方","港杂费承担方":"港杂费承担方","产品名称":"产品名称","票":"票","否":"否","是":"是","货代名称":"货代名称","起运地":"起运地","目的地":"目的地","柜型":"柜型","询价数量":"询价数量","询价单位":"询价单位","是否抛货":"是否抛货","体积（CBM）":"体积（CBM）","有效期":"有效期","国内费用 RMB/票":"国内费用 RMB/票","最高国际运费 USD/票":"最高国际运费 USD/票","东帝汶":"东帝汶","荷属安地列斯群岛":"荷属安地列斯群岛","香港":"香港","澳门":"澳门","台湾":"台湾","巴勒斯坦":"巴勒斯坦","中国（买方/开证行参考）":"中国（买方/开证行参考）","塞卜泰（休达）":"塞卜泰（休达）","马约特岛":"马约特岛","加那利群岛":"加那利群岛","梅利利亚":"梅利利亚","博内尔":"博内尔","库腊索岛":"库腊索岛","萨巴":"萨巴","圣马丁岛":"圣马丁岛","盖比群岛":"盖比群岛","社会群岛":"社会群岛","土阿莫土群岛":"土阿莫土群岛","马恩岛":"马恩岛","诺曼底群岛":"诺曼底群岛","0–30 天":"0–30 天","31–60 天":"31–60 天","61–90 天":"61–90 天","91–180 天":"91–180 天","181 天–1 年":"181 天–1 年","1–2 年":"1–2 年","十":"十","天":"天","周":"周","个月":"个月","年":"年","同柜核算须为有效对象。":"同柜核算须为有效对象。","请选择有效的同柜费用分摊方式。":"请选择有效的同柜费用分摊方式。","同柜核算至少需要一条产品明细。":"同柜核算至少需要一条产品明细。","整柜国际运费":"整柜国际运费","整柜最高国际运费":"整柜最高国际运费","整柜国内费用":"整柜国内费用","整柜最高国际运费不能低于国际运费。":"整柜最高国际运费不能低于国际运费。","整柜国际运费差额超出可核算范围。":"整柜国际运费差额超出可核算范围。","净重（kg）":"净重（kg）","毛重（kg）":"毛重（kg）","每条产品均须填写手工分摊比例，合计须为 100%。":"每条产品均须填写手工分摊比例，合计须为 100%。","柜级客户、港口、柜型和交货信息须为文本。":"柜级客户、港口、柜型和交货信息须为文本。","产品直计费用合计超出可核算范围。":"产品直计费用合计超出可核算范围。","同柜核算合计超出可核算范围。":"同柜核算合计超出可核算范围。","ETD 只能输入英文字符、数字和标点。":"ETD accepts English letters, digits, spaces and punctuation only.","记录必须是有效对象。":"记录必须是有效对象。","请填写产品名称和 CAS 号，格式如 67-68-5。":"请填写产品名称和 CAS 号，格式如 67-68-5。","货物危险性须为文本。":"货物危险性须为文本。","请填写 0–100 的增值税率。":"请填写 0–100 的增值税率。","请填写 0–100 的退税率。":"请填写 0–100 的退税率。","工厂报价须填写产品名称和有效正数价格。":"工厂报价须填写产品名称和有效正数价格。","工厂报价须确认币种和计价单位。":"工厂报价须确认币种和计价单位。","请填写 0–100 的退税率，不退税填 0。":"请填写 0–100 的退税率，不退税填 0。","货代报价须填写货代名称。":"货代报价须填写货代名称。","货代报价须分别填写起运地和目的地。":"货代报价须分别填写起运地和目的地。","货代报价须确认有效运输方式。":"货代报价须确认有效运输方式。","整柜报价须选择有效柜型。":"整柜报价须选择有效柜型。","拼箱或空运报价须填写询价数量。":"拼箱或空运报价须填写询价数量。","拼箱或空运报价须选择询价单位。":"拼箱或空运报价须选择询价单位。","拼箱报价须选择是否抛货。":"拼箱报价须选择是否抛货。","抛货报价须填写体积（CBM）。":"抛货报价须填写体积（CBM）。","货代报价须填写货代、路线和费用口径。":"货代报价须填写货代、路线和费用口径。","货代报价须填写有效日期（年-月-日）。":"货代报价须填写有效日期（年-月-日）。","运费和国内费用须为非负数，无费用填 0。":"运费和国内费用须为非负数，无费用填 0。","核算记录须包含有效模式、产品和核算数据。":"核算记录须包含有效模式、产品和核算数据。","核算记录中的数量、费用、汇率或退税率无效。":"核算记录中的数量、费用、汇率或退税率无效。","核算记录缺少有效计算结果。":"核算记录缺少有效计算结果。","核算记录的最高运费计算结果无效。":"核算记录的最高运费计算结果无效。","核算记录缺少有效保存时间。":"核算记录缺少有效保存时间。","未知记录类型。":"未知记录类型。","备份必须是有效数据对象。":"备份必须是有效数据对象。","备份须包含工厂报价、货代报价和核算记录数组。":"备份须包含工厂报价、货代报价和核算记录数组。","工厂报价":"Supplier quotes","货代报价":"Freight quotes","核算记录":"Calculation history","产品目录须为数组。":"产品目录须为数组。","同柜核算记录须为数组。":"同柜核算记录须为数组。","缺少有效保存时间。":"缺少有效保存时间。","非危险品":"非危险品","(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])":"(?:USD|RMB|CNY|人民币|美金|美元|元|[$￥¥])","不打托":"不打托","CAS号":"CAS号","交货期":"交货期","含量":"含量","纯度":"纯度","含量/纯度":"含量/纯度","质量指标":"质量指标","危险性":"危险性","危险品":"危险品","危险货物":"危险货物","危险品类别":"危险品类别","危险品等级":"危险品等级","危险货物类别":"危险货物类别","未记录":"未记录","人民币采购":"RMB procurement","美元采购":"USD procurement","自有工厂倒推":"Factory price reverse calculation","产品目录":"产品目录","报价国家":"报价国家","对客单价":"对客单价","国际运费":"国际运费","国内费用":"国内费用","增值税率":"增值税率","退税率":"退税率","核算方式":"核算方式","自动":"Automatic","按净重":"Net weight","按毛重":"Gross weight","按体积":"Volume","按手工比例":"Manual percentages","公共费用分摊方式":"Shared cost allocation","最低国际运费 USD/柜":"最低国际运费 USD/柜","最高国际运费 USD/柜":"最高国际运费 USD/柜","国内费用 RMB/柜":"国内费用 RMB/柜","毛重 kg":"Gross weight (kg)","体积 CBM（选填）":"Volume (CBM, optional)","手工分摊比例 %":"Allocation (%)","产品专属国际运费 USD":"产品专属国际运费 USD","产品专属国内费用 RMB":"产品专属国内费用 RMB","未知操作":"未知操作","仅支持更新工厂报价":"仅支持更新工厂报价","仅支持更新工厂报价或产品":"仅支持更新工厂报价或产品","报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。":"The quote workbench server is still running an older version. Fully quit and restart Harness, or re-enable the quote workbench plugin, then try again.","输入国家中文 / English / 代码":"输入国家中文 / English / 代码","没有匹配的国家 / 地区":"没有匹配的国家 / 地区","输入产品名称搜索":"Search by product name","未找到相似产品，可继续手动输入。":"No similar products. You can keep typing a custom name.","↑↓ 选择 · Enter 确认":"↑↓ Choose · Enter to confirm","产品推荐":"Product suggestions","相似":"Similar","ETD 只能输入英文字符、数字和标点":"ETD 只能输入英文字符、数字和标点","数量只能填写阿拉伯数字":"Quantity must be Arabic digits only","不能包含中文":"Chinese characters are not allowed","正在编辑已保存的报价。":"正在编辑已保存的报价。","已复制到新报价草稿，请确认后保存。":"Copied to a new quote draft. Review it before saving.","已保存。":"已保存。","同时导出内部成本页":"Also export internal costing sheets","包含成本数据":"Include costing data","请选择与当前采购币种及 CAS 相符的报价。":"请选择与当前采购币种及 CAS 相符的报价。","已自动填入工厂报价的采购单价、退税率、产品和 CAS，报价含明确数量时同步填入数量；请补充交货地点、运费和汇率。":"Filled the quote price, rebate, product and CAS, plus quantity when the quote states it. Add the delivery place, freight and FX.","删除这条记录？":"删除这条记录？","汇率":"汇率","采购单价":"采购单价","收汇汇率":"收汇汇率","最低国际运费":"最低国际运费","最高国际运费":"最高国际运费","FCA 成本 USD/kg":"FCA 成本 USD/kg","C&F 成本 USD/kg":"C&F 成本 USD/kg","C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。":"C&F（CFR）成本、预计利润和利润率按最低 / 最高国际运费计算区间；最高与最低相同时为单值，不含资金利息、货运险及信保费。","填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。":"填写高于最低运费的「最高国际运费」后，C&F 成本、利润和利润率会显示区间。","盈亏平衡对客单价 USD/kg":"盈亏平衡对客单价 USD/kg","最高国际运费低于最低国际运费，请调整后才能保存。":"最高国际运费低于最低国际运费，请调整后才能保存。","人民币含税倒推价 RMB/kg":"人民币含税倒推价 RMB/kg","美元不含税倒推价 USD/kg":"美元不含税倒推价 USD/kg","按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。":"按最低 / 最高国际运费计算倒推价区间；人民币含税倒推价按增值税率和退税率换算。","预计利润 USD":"预计利润 USD","采购成本利润率":"采购成本利润率","人民币利润 RMB":"人民币利润 RMB","运输保险 USD":"运输保险 USD","信用保险 USD":"信用保险 USD","资金占用 USD":"资金占用 USD","退税率不能达到 100% + 增值税率，请调整。":"退税率不能达到 100% + 增值税率，请调整。","最高国际运费不能低于最低国际运费，请调整。":"最高国际运费不能低于最低国际运费，请调整。","请补全数量、售价、汇率、费用和费率。无费用请填 0。":"请补全数量、售价、汇率、费用和费率。无费用请填 0。","请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。":"请补全数量、单价、汇率、费用和费率。无费用请填 0，最高运费不得低于最低运费。","已复制到新核算草稿，请确认后保存。":"Copied to a new calculation draft. Review it before saving.","数量只能填写阿拉伯数字。":"数量只能填写阿拉伯数字。","已覆盖原报价。":"已覆盖原报价。","已另存为新的报价。":"已另存为新的报价。","已覆盖原核算记录，核算页面已清空。":"已覆盖原核算记录，核算页面已清空。","已另存为新的核算记录，核算页面已清空。":"已另存为新的核算记录，核算页面已清空。","已保存，核算页面已清空。":"已保存，核算页面已清空。","报价工作台备份.json":"报价工作台备份.json","包含内部成本页":"包含内部成本页","仅含客户 Quotation 页":"仅含客户 Quotation 页","请先在 01 选择对应工厂报价":"请先在 01 选择对应工厂报价","请先勾选要合并的核算记录":"请先勾选要合并的核算记录","备份超过 10 MB":"备份超过 10 MB","导入将替换全部记录，请确认已备份。":"导入将替换全部记录，请确认已备份。","完整报价明细":"完整报价明细","暂无明细":"暂无明细","带入核算":"Use in calculation","编辑":"Edit","复制":"Copy","删除":"Delete","询价":"询价","口径未填写":"口径未填写","未匹配工厂":"No matching factory","地点未记录":"地点未记录","选择这条核算记录":"Select this calculation","选择":"Select","粘贴工厂报价":"粘贴工厂报价","已保存":"Saved","1390美金青岛，22t/20GP不打托，11月中交货":"1390美金青岛，22t/20GP不打托，11月中交货","原始报价 / Excel 表格":"原始报价 / Excel 表格","正在解析…":"Parsing…","AI 提取字段":"Extract with AI","模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。":"模型没有从这段内容中识别到报价，请补充数量、价格、单位等信息或换一个模型。","规则提取":"规则提取","没有识别到报价，请先粘贴报价文本。":"没有识别到报价，请先粘贴报价文本。","正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。":"正在编辑已保存的报价：可覆盖原报价，或另存为新报价；覆盖会保留原创建时间。","覆盖原报价":"覆盖原报价","确认并保存报价":"确认并保存报价","另存为新报价":"另存为新报价","取消编辑":"取消编辑","未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。":"未选择解析模型，请到 设置 → 报价工作台 配置；字段也可手动填写。","已保存的工厂报价":"已保存的工厂报价","暂无工厂报价":"暂无工厂报价","该 CAS 号已在目录中。":"该 CAS 号已在目录中。","编辑产品":"编辑产品","新增产品":"新增产品","保存修改":"保存修改","保存产品":"保存产品","来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。":"来自报价的产品：CAS 已锁定；货物危险性、税率留空时继续按报价/核算自动取值，填写后以目录设置为准。","货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。":"货物危险性留空时按该 CAS 最近一次工厂报价自动取值；税率留空时按核算或工厂报价自动取值；填写后以目录设置为准。","目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。":"目录同时包含手工产品及已保存报价中的产品；编辑来自报价的产品会保存一条目录覆盖，删除覆盖后恢复报价名称和货物危险性。","搜索产品名称或 CAS":"搜索产品名称或 CAS","来自已保存报价":"来自已保存报价","带入工厂":"带入工厂","没有符合条件的产品。":"没有符合条件的产品。","新增货代报价":"新增货代报价","拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。":"拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。","整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。":"整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。","保存货代报价":"保存货代报价","货代报价比较":"货代报价比较","已选报价存在口径不一致、过期或数据不完整，无法计算均值。":"已选报价存在口径不一致、过期或数据不完整，无法计算均值。","国际运费 / 国内费用均值":"国际运费 / 国内费用均值","暂无货代报价":"暂无货代报价","勾选同一客户的核算记录后，可合并输出一张报价单。":"Select calculations for the same customer to merge them into one quotation.","只能合并同一客户的记录；请检查所选记录的客户名称。":"Only calculations for the same customer can be merged. Check the selected customer names.","CAS 关键词":"CAS keyword","如 67-68 或 6768":"e.g. 67-68 or 6768","按 CAS 筛选核算记录":"Filter history by CAS","客户名称关键词":"Customer keyword","如 STIM":"e.g. STIM","按客户名称筛选核算记录":"Filter history by customer","清除筛选":"Clear filters","全选当前结果":"Select current results","清除选择":"Clear selection","合并输出报价单":"Merge quotation","没有符合 CAS 或客户名称关键词的核算记录。":"没有符合 CAS 或客户名称关键词的核算记录。","暂无核算记录":"暂无核算记录","当前同柜草稿有未保存的修改。放弃修改并继续？":"当前同柜草稿有未保存的修改。放弃修改并继续？","已载入同柜样例。":"已载入同柜样例。","已复制为新方案草稿。":"已复制为新方案草稿。","已更新同柜方案。":"已更新同柜方案。","已保存同柜方案。":"已保存同柜方案。","删除这条同柜方案？":"删除这条同柜方案？","已删除同柜方案。":"已删除同柜方案。","移除产品":"Remove product","由已保存记录带入":"由已保存记录带入","选择工厂报价或核算记录":"选择工厂报价或核算记录","暂无可带入的记录，可手动填写":"暂无可带入的记录，可手动填写","未填写工厂":"未填写工厂","日期未记录":"日期未记录","未填写客户":"未填写客户","解除工厂关联":"解除工厂关联","净重 kg":"Net weight (kg)","专属费用备注":"专属费用备注","采购、汇率与费率":"采购、汇率与费率","含税采购单价 RMB/kg":"含税采购单价 RMB/kg","采购单价 USD/kg":"采购单价 USD/kg","实际工厂成本 USD/kg（选填）":"实际工厂成本 USD/kg（选填）","选择国家、账期和付款方式可查信保费率，也可手动填写。":"选择国家、账期和付款方式可查信保费率，也可手动填写。","填写实际工厂成本后可计算该产品利润。":"填写实际工厂成本后可计算该产品利润。","公共国际运费 USD":"公共国际运费 USD","公共国内费用 RMB":"公共国内费用 RMB","专属国际 / 国内费用":"专属国际 / 国内费用","实际计入国际运费 USD/kg":"实际计入国际运费 USD/kg","实际计入国内费用 RMB/kg":"实际计入国内费用 RMB/kg","总成本（含保险和利息）USD/kg":"总成本（含保险和利息）USD/kg","总成本（含保险和利息）USD":"总成本（含保险和利息）USD","预计利润 USD/kg":"预计利润 USD/kg","销售利润率":"销售利润率","分摊":"分摊","请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。":"请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。","补填实际工厂成本后可显示总成本及利润。":"补填实际工厂成本后可显示总成本及利润。","请先补齐分摊所需数据。":"请先补齐分摊所需数据。","请修改表单中的文本格式。":"请修改表单中的文本格式。","请填写客户名称后输出报价单。":"请填写客户名称后输出报价单。","每个产品填写百分比，合计须为 100%。":"每个产品填写百分比，合计须为 100%。","所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。":"所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。","同柜核算":"Shared-container calculation","载入同柜样例":"Load shared-container example","新建方案":"New plan","正在编辑已保存方案。":"正在编辑已保存方案。","客户与订舱信息":"Customer and booking details","货代报价来源（选填）":"Freight quote (optional)","手动填写柜型、航线及费用":"手动填写柜型、航线及费用","暂无有效整柜报价，可手动填写":"暂无有效整柜报价，可手动填写","原货代":"原货代","已保存的报价快照":"已保存的报价快照","有效至":"有效至","当前方案保留此前带入的货代报价；可从列表改选有效报价。":"当前方案保留此前带入的货代报价；可从列表改选有效报价。","最高国际运费留空时按最低值计算，无柜级费用请填 0。":"最高国际运费留空时按最低值计算，无柜级费用请填 0。","FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。":"FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。","柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。":"柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。","添加产品":"Add product","更新方案":"Update plan","保存方案":"Save plan","另存为新方案":"Save as new plan","连接记录服务后可保存方案。":"连接记录服务后可保存方案。","保存后可从右侧方案列表重新打开。":"保存后可从右侧方案列表重新打开。","分摊与利润":"Allocation and profit","输出同柜报价单":"Export shared-container quotation","生成可编辑的英文 Excel 报价单。":"生成可编辑的英文 Excel 报价单。","实际分摊方式":"Allocation basis used","已按可用数据切换":"已按可用数据切换","柜级公共国际运费 USD":"柜级公共国际运费 USD","柜级公共国内费用 RMB":"柜级公共国内费用 RMB","产品专属国际 / 国内费用合计":"产品专属国际 / 国内费用合计","总净重 kg":"总净重 kg","销售总额 USD":"销售总额 USD","整柜总成本（含保险和利息）USD":"整柜总成本（含保险和利息）USD","整柜预计利润 USD":"整柜预计利润 USD","整柜销售利润率":"整柜销售利润率","结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。":"结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。","各产品均能计算利润后，显示整柜总成本及利润。":"各产品均能计算利润后，显示整柜总成本及利润。","已保存的同柜方案":"Saved shared-container plans","暂无已保存方案。":"暂无已保存方案。","连接记录服务后可查看已保存方案。":"连接记录服务后可查看已保存方案。","当前方案":"当前方案","未填写柜型":"未填写柜型","打开":"打开","资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。":"资金占用月数默认同账期，可手动修改；手动修改后不再随账期变化。","01 / 产品与报价":"01 / 产品与报价","02 / 成本与参数":"02 / 成本与参数","最低国际运费 USD/票":"最低国际运费 USD/票","国内费用填写我方承担的完整总额，避免重复计入货代报价。":"国内费用填写我方承担的完整总额，避免重复计入货代报价。","自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。":"自有工厂倒推只需收汇汇率；人民币含税倒推价按增值税率和退税率换算。","01 / 选取工厂报价":"01 / 选取工厂报价","增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。":"增值税率和退税率按 CAS 绑定：输入有历史记录的 CAS 自动代入，保存核算后会记住该产品的税率。","选取工厂报价":"选取工厂报价","请选择已保存的工厂报价":"请选择已保存的工厂报价","暂无该 CAS 的可用工厂报价":"暂无该 CAS 的可用工厂报价","暂无可用的工厂报价":"暂无可用的工厂报价","带入成本":"带入成本","02 / 工厂与运输成本":"02 / 工厂与运输成本","03 / 对客户报价":"03 / 对客户报价","04 / 其他费率、资金占用情况":"04 / 其他费率、资金占用情况","补全核算后可输出。":"补全核算后可输出。","请先填写产品名称。":"Enter a product name first.","请先在 01 选择对应工厂报价。":"Select the matching factory quote in step 01 first.","生成英文 Quotation 和内部 Costing 工作表，可直接编辑。":"Creates editable English Quotation and internal Costing sheets.","报价核算":"Quote calculation","载入 Excel 样例":"载入 Excel 样例","当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。":"当前国家、账期和付款方式没有匹配的信保费率，请核对条件或手动填写费率；不可按 0 处理。","选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。":"选择国家、账期和付款方式自动带出信保费率，或直接手填；账期按每月 30 天计算。","本次核算":"本次核算","输出报价单":"Export quotation","生成可编辑的英文 Excel 报价单":"Create an editable English Excel quotation","正在编辑历史记录：可另存为新记录，或覆盖原记录。":"正在编辑历史记录：可另存为新记录，或覆盖原记录。","另存为新记录":"另存为新记录","保存本次核算":"保存本次核算","覆盖原记录":"覆盖原记录","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。":"Same insurance, interest and reverse-calculation formulas as before; the workbook has editable English Quotation and internal Costing sheets.","报价工作台":"Quote workbench","正在加载报价记录…":"正在加载报价记录…","采购 · 物流 · 利润":"采购 · 物流 · 利润","界面缩放":"Interface zoom","缩小（Ctrl + -）":"Zoom out (Ctrl + -)","缩小":"Zoom out","恢复默认大小（Ctrl + 0）":"Reset size (Ctrl + 0)","放大（Ctrl + =）":"Zoom in (Ctrl + =)","放大":"Zoom in","刷新记录":"Refresh records","同步飞书（有待同步）":"同步飞书（有待同步）","同步飞书":"同步飞书","导出备份":"Export backup","导入备份":"Import backup","检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：":"检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：","保留本地":"保留本地","采用远端":"采用远端","记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。":"记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。","配置已保存，但同步未就绪":"配置已保存，但同步未就绪","飞书同步设置已保存，并已检查/创建数据表。":"飞书同步设置已保存，并已检查/创建数据表。","已完成一次全量拉取与推送。":"已完成一次全量拉取与推送。","飞书账号授权成功。":"飞书账号授权成功。","已退出飞书账号授权。":"已退出飞书账号授权。","已保存，下一次解析立即生效。":"Saved. The next parse uses it immediately.","AI 报价解析":"AI quote parsing","粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。":"粘贴工厂报价时，用来提取产品、价格、单位、条款等字段的大模型。列表来自当前 Harness 已接入的提供方与模型。","解析模型":"Parsing model","跟随 Harness 默认模型":"Use the Harness default model","保存":"Save","刷新模型列表":"Refresh model list","飞书同步":"飞书同步","把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。":"把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。","飞书应用 App ID":"飞书应用 App ID","已保存，留空则不修改":"已保存，留空则不修改","飞书应用 App Secret":"飞书应用 App Secret","多维表格 app_token":"多维表格 app_token","多维表格 Base 的 app_token":"多维表格 Base 的 app_token","启用飞书同步":"启用飞书同步","个人账号授权":"个人账号授权","同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。":"同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。","当前已授权":"当前已授权","重新授权":"重新授权","退出授权":"退出授权","授权飞书账号":"授权飞书账号","或粘贴授权码":"或粘贴授权码","从回调地址粘贴 code 或整条 URL":"从回调地址粘贴 code 或整条 URL","提交授权码":"提交授权码","飞书同步已就绪。":"飞书同步已就绪。","飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。":"飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。","保存飞书设置":"保存飞书设置","立即同步":"立即同步","正在读取可用模型…":"Loading available models…","当前生效":"In effect","当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。":"当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。","没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。":"没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。","导出 Excel 报价单":"Export Excel quotation","沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含「报价单」和「成本核算」两个可编辑工作表。":"Same insurance, interest and reverse-calculation formulas as before; the workbook has editable “Quotation” and “Costing” sheets.","各产品均填写体积时按体积分摊，否则使用完整的毛重，最后使用净重。":"Use volume when supplied for every product, then gross weight if complete, otherwise net weight."};
  ctx.effect(() => ctx.locale.register('quote-workbench', 'zh', zh));
  ctx.effect(() => ctx.locale.register('quote-workbench', 'en', en));
  const translate = ctx.locale.bind('quote-workbench');
  const t = text => Object.hasOwn(zh, text) ? translate(text) : text;
- const { App, Icon, Settings } = createUI(React, ctx, t, ".qw-root{height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:1.5}\n.qw-root *{box-sizing:border-box}\n.qw-content{flex:1;min-height:0;width:100%;max-width:1600px;margin:0 auto;padding:14px 18px 10px;display:flex;flex-direction:column;gap:8px}\n.qw-header{flex:0 0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}\n.qw-brand{display:flex;align-items:baseline;gap:10px;min-width:0}\n.qw-root h1{font-size:18px;font-weight:600;margin:0;white-space:nowrap}\n.qw-sub{font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}\n.qw-root h2{font-size:13px;font-weight:600;margin:0}\n.qw-root h3{font-size:10.5px;font-weight:600;letter-spacing:.05em;margin:0 0 5px;color:var(--dsw-alias-label-secondary);text-transform:uppercase}\n.qw-root p{margin:0}\n.qw-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.qw-zoom{display:flex;align-items:center;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;overflow:hidden;background:var(--dsw-alias-bg-layer-1)}\n.qw-root .qw-zoom button{border:0;border-radius:0;background:transparent;padding:5px 7px;font-size:11.5px;line-height:1.4;min-width:27px}\n.qw-root .qw-zoom button + button{border-left:1px solid var(--dsw-alias-border-l1)}\n.qw-root .qw-zoom .qw-zoom-value{min-width:44px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary)}\n.qw-tabs{flex:0 0 auto;display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dsw-alias-border-l1);padding-bottom:8px}\n.qw-root button{font:inherit;font-size:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:inherit;cursor:pointer;padding:5px 10px;margin:0;white-space:nowrap}\n.qw-root button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}\n.qw-root button:disabled{opacity:.45;cursor:default}\n.qw-root button[aria-current=page],.qw-root button[aria-pressed=true]{color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-interactive-bg-active);border-color:var(--dsw-alias-brand-primary)}\n.qw-root button.qw-primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);border-color:transparent}\n.qw-root button.qw-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}\n.qw-root :is(input,select,textarea){font:inherit;font-size:12.5px;min-width:0;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:5px 7px;border-radius:6px}\n.qw-root :is(input,select,textarea,button):focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-root textarea{resize:vertical;min-height:52px;line-height:1.45}\n.qw-root label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--dsw-alias-label-secondary);min-width:0}\n.qw-country-select{position:relative}\n.qw-country-menu{position:absolute;z-index:30;left:0;right:0;top:calc(100% + 4px);max-height:210px;overflow:auto;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12);padding:4px}\n.qw-country-option{padding:5px 8px;border-radius:5px;font-size:12px;line-height:1.4;color:var(--dsw-alias-label-primary);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.qw-country-option.qw-active,.qw-country-option:hover{background:var(--dsw-alias-interactive-bg-hover)}\n.qw-country-option[aria-selected=true]{color:var(--dsw-alias-brand-primary);font-weight:600}\n.qw-country-empty{padding:6px 8px;font-size:11px;color:var(--dsw-alias-label-secondary)}\n.qw-product-menu { overscroll-behavior: contain; }\n.qw-product-option { white-space: normal; overflow-wrap: anywhere; }\n.qw-product-option small { display: block; color: var(--dsw-alias-label-secondary); }\n.qw-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px 10px}\n.qw-grid.qw-freight-form{grid-template-columns:repeat(2,minmax(0,1fr))}\n.qw-grid.qw-3col{grid-template-columns:repeat(3,minmax(0,1fr))}\n.qw-grid > .qw-span-2{grid-column:span 2}\n.qw-modes{display:flex;gap:5px;flex-wrap:wrap;margin:0 0 8px}\n.qw-alerts{flex:0 0 auto;display:flex;flex-direction:column;gap:2px}\n.qw-error{font-size:11.5px;color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:5px 9px}\n.qw-status{font-size:11.5px;color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:5px 9px}\n.qw-foot-note{flex:0 0 auto;font-size:10.5px;color:var(--dsw-alias-label-secondary);text-align:right}\n.qw-body{flex:1;min-height:0;display:grid;gap:12px}\n.qw-body.qw-factory{grid-template-columns:minmax(0,1.65fr) minmax(290px,1fr)}\n.qw-body.qw-calc{grid-template-columns:minmax(0,1.9fr) minmax(280px,.8fr)}\n.qw-body.qw-single{display:block;overflow:auto;padding-right:4px}\n.qw-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}\n.qw-card{display:flex;flex-direction:column;min-height:0;padding:12px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:11px;background:var(--dsw-alias-bg-layer-1)}\n.qw-form{overflow:auto;padding-right:12px}\n.qw-list,.qw-results{overflow:hidden}\n.qw-card-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;min-height:22px}\n.qw-section{margin-top:4px}\n.qw-section + .qw-section{margin-top:9px}\n.qw-form > textarea{margin-bottom:8px}\n.qw-form > .qw-toolbar{margin-bottom:8px}\n.qw-badge{flex:0 0 auto;font-size:10.5px;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:1px 8px;white-space:nowrap}\n.qw-note{font-size:10.5px;line-height:1.45;color:var(--dsw-alias-label-secondary);margin:3px 0 0;overflow-wrap:anywhere}\n.qw-field-error{font-size:10.5px;line-height:1.35;color:var(--dsw-alias-state-error-primary);margin:0;overflow-wrap:anywhere}\n.qw-root input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}\n.qw-source{display:flex;gap:6px;align-items:center}\n.qw-source select{flex:1;min-width:0}\n.qw-source button{flex:0 0 auto}\n.qw-filters{display:flex;align-items:flex-end;gap:8px 10px;flex-wrap:wrap;margin-bottom:6px}\n.qw-filters .qw-filter{flex:1 1 200px;min-width:150px;max-width:280px}\n.qw-filters button{flex:0 0 auto;margin-bottom:1px}\n.qw-history-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 4px}\n.qw-history-check{padding:0;flex:0 0 auto;margin-right:2px}\n.qw-form-foot{flex:0 0 auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:9px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}\n.qw-form-foot .qw-note{margin:0}\n.qw-list-body{flex:1;min-height:0;overflow:auto;padding-right:4px}\n.qw-item{display:flex;gap:10px;justify-content:space-between;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-item:last-child{border-bottom:0}\n.qw-item-main{flex:1;min-width:0}\n.qw-item h3{font-size:12.5px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--dsw-alias-label-primary);margin:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}\n.qw-price{font-weight:500;font-size:11.5px;color:var(--dsw-alias-brand-primary);font-variant-numeric:tabular-nums}\n.qw-item-meta{font-size:10.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);margin:1px 0 0;overflow-wrap:anywhere}\n.qw-item-detail{font-size:10.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);margin:1px 0 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.qw-item-actions{flex:0 0 auto;display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;max-width:46%}\n.qw-root .qw-field-wide{grid-column:1/-1}\n.qw-details{font-size:10.5px;color:var(--dsw-alias-label-secondary);margin-top:4px;overflow-wrap:anywhere}\n.qw-details summary{cursor:pointer;color:var(--dsw-alias-brand-primary)}\n.qw-details p{margin-top:4px}\n.qw-full-text{white-space:pre-wrap}\n.qw-item-actions button{font-size:10.5px;padding:3px 7px}\n.qw-root .qw-check{display:flex;flex-direction:row;align-items:center;color:var(--dsw-alias-label-primary);font-size:12px}\n.qw-root .qw-check input{width:14px;height:14px;accent-color:var(--dsw-alias-brand-primary);flex:0 0 auto}\n.qw-results-body{flex:1;min-height:0;overflow:auto;padding-right:4px}\n.qw-export-bar{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:2px 0 8px;margin-bottom:6px;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-export-bar .qw-note{margin:0;flex:1 1 120px;min-width:0}\n.qw-export-bar .qw-export-button{flex:0 0 auto}\n.qw-export-option{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}\n.qw-metric{padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-metric:last-child{border-bottom:0}\n.qw-metric span{display:block;font-size:10.5px;color:var(--dsw-alias-label-secondary)}\n.qw-metric strong{display:block;font-size:16.5px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:1px;overflow-wrap:anywhere}\n.qw-results-foot{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}\n.qw-results-foot button{align-self:flex-start}\n@media(max-width:1100px){.qw-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.qw-body.qw-factory{grid-template-columns:minmax(0,1.4fr) minmax(270px,1fr)}.qw-body.qw-calc{grid-template-columns:minmax(0,1.6fr) minmax(260px,.8fr)}}\n@media(max-width:1080px){.qw-body{display:flex;flex-direction:column;overflow:auto}.qw-form{overflow:visible}.qw-list-body,.qw-results-body{overflow:visible}.qw-columns{grid-template-columns:1fr}.qw-root h1{font-size:16px}.qw-content{padding:12px}}\n@media(max-width:720px){.qw-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.qw-grid.qw-freight-form{grid-template-columns:minmax(0,1fr)}.qw-grid.qw-3col{grid-template-columns:repeat(2,minmax(0,1fr))}.qw-sub{display:none}.qw-foot-note{text-align:left}}\n.qw-settings{height:100%;overflow:auto;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:1.5;padding:4px 0}\n.qw-settings *{box-sizing:border-box}\n.qw-settings-inner{max-width:720px;display:flex;flex-direction:column;gap:10px}\n.qw-settings h2{font-size:16px;font-weight:600;margin:0}\n.qw-settings .qw-note{font-size:12px;color:var(--dsw-alias-label-secondary);margin:0;line-height:1.5;overflow-wrap:anywhere}\n.qw-settings-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary)}\n.qw-settings select{font:inherit;font-size:13px;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:8px 10px;border-radius:8px}\n.qw-settings select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-settings-actions{display:flex;gap:8px;margin-top:4px}\n.qw-settings button{font:inherit;font-size:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:inherit;padding:6px 12px;cursor:pointer}\n.qw-settings button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}\n.qw-settings button:disabled{opacity:.45;cursor:default}\n.qw-settings button.qw-settings-primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);border-color:transparent}\n.qw-settings button.qw-settings-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}\n.qw-settings-error{font-size:12px;color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:6px 10px;margin:0}\n.qw-settings-status{font-size:12px;color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:6px 10px;margin:0}\n.qw-settings input[type=text],.qw-settings input[type=password]{font:inherit;font-size:13px;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:8px 10px;border-radius:8px}\n.qw-settings input[type=text]:focus-visible,.qw-settings input[type=password]:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-settings .qw-check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-primary)}\n.qw-settings-sep{border:0;border-top:1px solid var(--dsw-alias-border-l1);margin:14px 0;width:100%}\n.qw-settings-subhead{font-size:13px;font-weight:600;margin:8px 0 0}\n.qw-conflict{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;padding:4px 0;color:var(--dsw-alias-label-primary)}\n.qw-conflict-actions{display:flex;gap:6px;flex:0 0 auto}\nbutton.qw-mini{font:inherit;font-size:11px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:inherit;cursor:pointer}\nbutton.qw-mini:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}");
+ const { App, Icon, Settings } = createUI(React, ctx, t, ".qw-root{height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:1.5}\n.qw-root *{box-sizing:border-box}\n.qw-content{flex:1;min-height:0;width:100%;max-width:1600px;margin:0 auto;padding:14px 18px 10px;display:flex;flex-direction:column;gap:8px}\n.qw-header{flex:0 0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}\n.qw-brand{display:flex;align-items:baseline;gap:10px;min-width:0}\n.qw-root h1{font-size:18px;font-weight:600;margin:0;white-space:nowrap}\n.qw-sub{font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}\n.qw-root h2{font-size:13px;font-weight:600;margin:0}\n.qw-root h3{font-size:10.5px;font-weight:600;letter-spacing:.05em;margin:0 0 5px;color:var(--dsw-alias-label-secondary);text-transform:uppercase}\n.qw-root p{margin:0}\n.qw-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.qw-zoom{display:flex;align-items:center;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;overflow:hidden;background:var(--dsw-alias-bg-layer-1)}\n.qw-root .qw-zoom button{border:0;border-radius:0;background:transparent;padding:5px 7px;font-size:11.5px;line-height:1.4;min-width:27px}\n.qw-root .qw-zoom button + button{border-left:1px solid var(--dsw-alias-border-l1)}\n.qw-root .qw-zoom .qw-zoom-value{min-width:44px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary)}\n.qw-tabs{flex:0 0 auto;display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dsw-alias-border-l1);padding-bottom:8px}\n.qw-root button{font:inherit;font-size:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:inherit;cursor:pointer;padding:5px 10px;margin:0;white-space:nowrap}\n.qw-root button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}\n.qw-root button:disabled{opacity:.45;cursor:default}\n.qw-root button[aria-current=page],.qw-root button[aria-pressed=true]{color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-interactive-bg-active);border-color:var(--dsw-alias-brand-primary)}\n.qw-root button.qw-primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);border-color:transparent}\n.qw-root button.qw-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}\n.qw-root :is(input,select,textarea){font:inherit;font-size:12.5px;min-width:0;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:5px 7px;border-radius:6px}\n.qw-root :is(input,select,textarea,button):focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-root textarea{resize:vertical;min-height:52px;line-height:1.45}\n.qw-root label{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--dsw-alias-label-secondary);min-width:0}\n.qw-country-select{position:relative}\n.qw-country-menu{position:absolute;z-index:30;left:0;right:0;top:calc(100% + 4px);max-height:210px;overflow:auto;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12);padding:4px}\n.qw-country-option{padding:5px 8px;border-radius:5px;font-size:12px;line-height:1.4;color:var(--dsw-alias-label-primary);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.qw-country-option.qw-active,.qw-country-option:hover{background:var(--dsw-alias-interactive-bg-hover)}\n.qw-country-option[aria-selected=true]{color:var(--dsw-alias-brand-primary);font-weight:600}\n.qw-country-empty{padding:6px 8px;font-size:11px;color:var(--dsw-alias-label-secondary)}\n.qw-product-menu { overscroll-behavior: contain; }\n.qw-product-option { white-space: normal; overflow-wrap: anywhere; }\n.qw-product-option small { display: block; color: var(--dsw-alias-label-secondary); }\n.qw-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px 10px}\n.qw-grid.qw-freight-form{grid-template-columns:repeat(2,minmax(0,1fr))}\n.qw-grid.qw-3col{grid-template-columns:repeat(3,minmax(0,1fr))}\n.qw-grid > .qw-span-2{grid-column:span 2}\n.qw-modes{display:flex;gap:5px;flex-wrap:wrap;margin:0 0 8px}\n.qw-alerts{flex:0 0 auto;display:flex;flex-direction:column;gap:2px}\n.qw-error{font-size:11.5px;color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:5px 9px}\n.qw-status{font-size:11.5px;color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:5px 9px}\n.qw-foot-note{flex:0 0 auto;font-size:10.5px;color:var(--dsw-alias-label-secondary);text-align:right}\n.qw-body{flex:1;min-height:0;display:grid;gap:12px}\n.qw-body.qw-factory{grid-template-columns:minmax(0,1.65fr) minmax(290px,1fr)}\n.qw-body.qw-calc{grid-template-columns:minmax(0,1.9fr) minmax(280px,.8fr)}\n.qw-body.qw-single{display:block;overflow:auto;padding-right:4px}\n.qw-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}\n.qw-card{display:flex;flex-direction:column;min-height:0;padding:12px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:11px;background:var(--dsw-alias-bg-layer-1)}\n.qw-form{overflow:auto;padding-right:12px}\n.qw-list,.qw-results{overflow:hidden}\n.qw-card-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;min-height:22px}\n.qw-section{margin-top:4px}\n.qw-section + .qw-section{margin-top:9px}\n.qw-form > textarea{margin-bottom:8px}\n.qw-form > .qw-toolbar{margin-bottom:8px}\n.qw-badge{flex:0 0 auto;font-size:10.5px;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:1px 8px;white-space:nowrap}\n.qw-note{font-size:10.5px;line-height:1.45;color:var(--dsw-alias-label-secondary);margin:3px 0 0;overflow-wrap:anywhere}\n.qw-field-error{font-size:10.5px;line-height:1.35;color:var(--dsw-alias-state-error-primary);margin:0;overflow-wrap:anywhere}\n.qw-root input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}\n.qw-source{display:flex;gap:6px;align-items:center}\n.qw-source select{flex:1;min-width:0}\n.qw-source button{flex:0 0 auto}\n.qw-filters{display:flex;align-items:flex-end;gap:8px 10px;flex-wrap:wrap;margin-bottom:6px}\n.qw-filters .qw-filter{flex:1 1 200px;min-width:150px;max-width:280px}\n.qw-filters button{flex:0 0 auto;margin-bottom:1px}\n.qw-history-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 4px}\n.qw-history-check{padding:0;flex:0 0 auto;margin-right:2px}\n.qw-form-foot{flex:0 0 auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:9px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}\n.qw-form-foot .qw-note{margin:0}\n.qw-list-body{flex:1;min-height:0;overflow:auto;padding-right:4px}\n.qw-item{display:flex;gap:10px;justify-content:space-between;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-item:last-child{border-bottom:0}\n.qw-item-main{flex:1;min-width:0}\n.qw-item h3{font-size:12.5px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--dsw-alias-label-primary);margin:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}\n.qw-price{font-weight:500;font-size:11.5px;color:var(--dsw-alias-brand-primary);font-variant-numeric:tabular-nums}\n.qw-item-meta{font-size:10.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);margin:1px 0 0;overflow-wrap:anywhere}\n.qw-item-detail{font-size:10.5px;line-height:1.4;color:var(--dsw-alias-label-secondary);margin:1px 0 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}\n.qw-item-actions{flex:0 0 auto;display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;max-width:46%}\n.qw-root .qw-field-wide{grid-column:1/-1}\n.qw-details{font-size:10.5px;color:var(--dsw-alias-label-secondary);margin-top:4px;overflow-wrap:anywhere}\n.qw-details summary{cursor:pointer;color:var(--dsw-alias-brand-primary)}\n.qw-details p{margin-top:4px}\n.qw-full-text{white-space:pre-wrap}\n.qw-item-actions button{font-size:10.5px;padding:3px 7px}\n.qw-root .qw-check{display:flex;flex-direction:row;align-items:center;color:var(--dsw-alias-label-primary);font-size:12px}\n.qw-root .qw-check input{width:14px;height:14px;accent-color:var(--dsw-alias-brand-primary);flex:0 0 auto}\n.qw-results-body{flex:1;min-height:0;overflow:auto;padding-right:4px}\n.qw-export-bar{flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:2px 0 8px;margin-bottom:6px;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-export-bar .qw-note{margin:0;flex:1 1 120px;min-width:0}\n.qw-export-bar .qw-export-button{flex:0 0 auto}\n.qw-export-option{flex:0 0 auto;font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}\n.qw-metric{padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-metric:last-child{border-bottom:0}\n.qw-metric span{display:block;font-size:10.5px;color:var(--dsw-alias-label-secondary)}\n.qw-metric strong{display:block;font-size:16.5px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:1px;overflow-wrap:anywhere}\n.qw-results-foot{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}\n.qw-results-foot button{align-self:flex-start}\n.qw-container-layout{grid-template-columns:minmax(0,1.55fr) minmax(330px,1fr)}\n.qw-container-side{display:flex;min-height:0;flex-direction:column;gap:12px;overflow:auto}\n.qw-container-side > .qw-card{flex:none}\n.qw-container-products{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding-top:6px}\n.qw-container-product,.qw-container-result-item{width:100%;padding:10px 0;border-top:1px solid var(--dsw-alias-border-l1)}\n.qw-container-product .qw-card-head h3,.qw-container-result-item .qw-card-head h3{margin:0;color:var(--dsw-alias-label-primary);font-size:12px;letter-spacing:0;text-transform:none;overflow-wrap:anywhere}\n.qw-container-source-fields{display:grid;grid-template-columns:minmax(105px,.8fr) minmax(0,2fr);gap:7px 10px;margin-bottom:8px}\n.qw-container-linked{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px}\n.qw-container-linked button{font-size:10.5px;padding:3px 7px}\n.qw-container-freight-source{margin:8px 0}\n.qw-container-product > .qw-grid + .qw-grid,.qw-container-direct-note{margin-top:7px}\n.qw-container-cost-fields{margin-top:8px}\n.qw-container-cost-fields summary{width:fit-content;margin-bottom:5px;cursor:pointer;font-size:11px;color:var(--dsw-alias-brand-primary)}\n.qw-container-cost-fields > .qw-grid + .qw-grid{margin-top:7px}\n.qw-container-basis{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;color:var(--dsw-alias-label-secondary);font-size:11px}\n.qw-container-basis strong{font-size:12.5px;color:var(--dsw-alias-label-primary)}\n.qw-container-issue{color:var(--dsw-alias-state-error-primary);font-size:12px;overflow-wrap:anywhere}\n.qw-container-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px;margin:0;font-variant-numeric:tabular-nums}\n.qw-container-metrics > div{min-width:0;padding:5px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}\n.qw-container-metrics dt{font-size:10.5px;color:var(--dsw-alias-label-secondary)}\n.qw-container-metrics dd{margin:0;font-size:12px;font-weight:600;overflow-wrap:anywhere}\n.qw-container-result-item{margin-top:9px;padding-bottom:0}\n@media(max-width:1080px){.qw-container-side{flex:none;overflow:visible}}\n@media(max-width:520px){.qw-container-source-fields{grid-template-columns:minmax(0,1fr)}}\n@media(max-width:1100px){.qw-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.qw-body.qw-factory{grid-template-columns:minmax(0,1.4fr) minmax(270px,1fr)}.qw-body.qw-calc{grid-template-columns:minmax(0,1.6fr) minmax(260px,.8fr)}}\n@media(max-width:1080px){.qw-body{display:flex;flex-direction:column;overflow:auto}.qw-form{overflow:visible}.qw-list-body,.qw-results-body{overflow:visible}.qw-columns{grid-template-columns:1fr}.qw-root h1{font-size:16px}.qw-content{padding:12px}}\n@media(max-width:720px){.qw-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.qw-grid.qw-freight-form{grid-template-columns:minmax(0,1fr)}.qw-grid.qw-3col{grid-template-columns:repeat(2,minmax(0,1fr))}.qw-sub{display:none}.qw-foot-note{text-align:left}}\n.qw-settings{height:100%;overflow:auto;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:1.5;padding:4px 0}\n.qw-settings *{box-sizing:border-box}\n.qw-settings-inner{max-width:720px;display:flex;flex-direction:column;gap:10px}\n.qw-settings h2{font-size:16px;font-weight:600;margin:0}\n.qw-settings .qw-note{font-size:12px;color:var(--dsw-alias-label-secondary);margin:0;line-height:1.5;overflow-wrap:anywhere}\n.qw-settings-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dsw-alias-label-secondary)}\n.qw-settings select{font:inherit;font-size:13px;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:8px 10px;border-radius:8px}\n.qw-settings select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-settings-actions{display:flex;gap:8px;margin-top:4px}\n.qw-settings button{font:inherit;font-size:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:inherit;padding:6px 12px;cursor:pointer}\n.qw-settings button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}\n.qw-settings button:disabled{opacity:.45;cursor:default}\n.qw-settings button.qw-settings-primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);border-color:transparent}\n.qw-settings button.qw-settings-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}\n.qw-settings-error{font-size:12px;color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:6px 10px;margin:0}\n.qw-settings-status{font-size:12px;color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid currentColor;border-radius:7px;padding:6px 10px;margin:0}\n.qw-settings input[type=text],.qw-settings input[type=password]{font:inherit;font-size:13px;width:100%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:8px 10px;border-radius:8px}\n.qw-settings input[type=text]:focus-visible,.qw-settings input[type=password]:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}\n.qw-settings .qw-check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-primary)}\n.qw-settings-sep{border:0;border-top:1px solid var(--dsw-alias-border-l1);margin:14px 0;width:100%}\n.qw-settings-subhead{font-size:13px;font-weight:600;margin:8px 0 0}\n.qw-conflict{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;padding:4px 0;color:var(--dsw-alias-label-primary)}\n.qw-conflict-actions{display:flex;gap:6px;flex:0 0 auto}\nbutton.qw-mini{font:inherit;font-size:11px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1);color:inherit;cursor:pointer}\nbutton.qw-mini:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}");
  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: 'quote-workbench', order: 7, label: () => t('报价工作台') }, Icon));
  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'quote-workbench' }, App));
  ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'quote-workbench', order: 60, label: () => t('报价工作台') }, Settings));

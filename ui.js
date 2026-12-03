@@ -39,7 +39,7 @@ function createUI(React, ctx, t, css) {
   }
   // Every unsaved page draft shares one session cache and expires five minutes after leaving the panel.
   const draftStorageKey = 'quote-workbench.drafts.v2', draftTtlMs = 5 * 60 * 1000;
-  const tabKeys = ['factory', 'calc', 'freight', 'history', 'products'];
+  const tabKeys = ['factory', 'calc', 'container', 'freight', 'history', 'products'];
   const TABLE_LABELS = { factories: '工厂报价', freights: '货代报价', history: '核算记录', products: '产品目录' };
   const FIELD_LABELS = { cas: 'CAS 号', quoteDate: '报价日期', quoteCountry: '报价国家', customer: '客户', product: '产品', sell: '对客单价', sea: '国际运费', local: '国内费用', agent: '货代名称', origin: '起运地', destination: '目的地', transportMode: '运输方式', price: '报价单价', tax: '增值税率', rebate: '退税率', hazard: '货物危险性', name: '产品名称', qty: '数量', mode: '核算方式' };
   const calcModes = ['rmb', 'usd', 'own'];
@@ -49,11 +49,53 @@ function createUI(React, ctx, t, css) {
     for (const mode of calcModes) { state.used[mode] = false; state.monthsManual[mode] = false; state.drafts[mode] = blankCalc(mode); state.sources[mode] = ''; }
     return state;
   }
+  const containerBasisLabels = { auto: '自动', net: '按净重', gross: '按毛重', volume: '按体积', manual: '按手工比例' };
+  const pickFields = (defs, ids) => ids.map(id => defs.find(([key]) => key === id)).filter(Boolean);
+  const containerFields = [
+    ...pickFields(basic, ['customer','customerTerm','place','etd']),
+    ...pickFields(freightFields, ['origin','destination','containerType']).map(def => def[0] === 'containerType' ? [def[0], def[1], ['', ...def[2]]] : def),
+    ['basis','公共费用分摊方式',Object.entries(containerBasisLabels)],
+    ['sea','最低国际运费 USD/柜','number'], ['seaMax','最高国际运费 USD/柜','number'], ['local','国内费用 RMB/柜','number'],
+  ];
+  const containerRowFields = [
+    ...pickFields(basic, ['product','cas','qty','sell']),
+    ['gross','毛重 kg','number'], ['volume','体积 CBM（选填）','number'], ['share','手工分摊比例 %','number'],
+    ['directSea','产品专属国际运费 USD','number'], ['directLocal','产品专属国内费用 RMB','number'],
+  ];
+  const containerItemCostFields = pickFields([...costs, ...basic, ...params], ['buy','fx','receive','tax','rebate','quoteCountry','creditMonths','creditPayment','transport','credit','interest','months']);
+  const containerChargeKeys = ['origin','destination','containerType','sea','local'];
+  const containerCommonKeys = ['customer','customerTerm','place','etd'];
+  let containerItemKey = 0;
+  function containerItem(item = {}) {
+    const mode = calcModes.includes(item.mode) ? item.mode : 'rmb';
+    const values = { ...blankCalc(mode), ...item.values };
+    for (const key of [...containerCommonKeys, 'transportMode','sea','seaMax','local']) delete values[key];
+    return { gross: null, volume: null, share: null, directSea: null, directLocal: null, directNote: '', actualCost: null, ...item, mode, values, draftKey: ++containerItemKey };
+  }
+  function containerDraft(form, id = null, dirty = false) {
+    return {
+      id: typeof id === 'string' ? id : null,
+      dirty,
+      form: { ...emptyForm(containerFields), basis: 'auto', ...form, items: form?.items?.length ? form.items.map(containerItem) : [containerItem()] },
+    };
+  }
+  function containerPayload(form) {
+    return { ...form, items: form.items.map(({ draftKey, monthsManual, ...item }) => ({ ...item, values: { ...item.values, cas: normalizeCas(item.values.cas) } })) };
+  }
+  const containerSample = {
+    basis: 'auto', customer: 'Sample Trading', customerTerm: 'CFR', place: 'Singapore',
+    origin: 'Qingdao', destination: 'Singapore', containerType: '40HQ', sea: 3000, seaMax: 3600, local: 4200,
+    items: [
+      { mode: 'usd', volume: 15, values: { product: 'Sample Alpha', qty: 16000, sell: 2.4, buy: 1.9, credit: 0 } },
+      { mode: 'usd', values: { product: 'Sample Beta', qty: 4000, sell: 5.2, buy: 4.3, credit: 0 } },
+    ],
+  };
   function blankDraft() {
     return {
       tab: 'factory',
       factory: { form: factoryForm(), raw: '', pending: [], index: 0, editing: null },
       calc: blankCalcCache(),
+      container: containerDraft(),
       freight: emptyForm(freightFields),
       product: { ...blankProduct },
       productEditing: null,
@@ -111,6 +153,9 @@ function createUI(React, ctx, t, css) {
       if (typeof calc.sources?.[mode] === 'string') empty.calc.sources[mode] = calc.sources[mode];
     }
 
+    if (isRecord(stored.container?.form) && Array.isArray(stored.container.form.items)) {
+      empty.container = containerDraft({ ...stored.container.form, items: stored.container.form.items.filter(isRecord) }, stored.container.id, stored.container.dirty === true);
+    }
     const freight = isRecord(stored.freight) ? stored.freight : {};
     empty.freight = { ...empty.freight, ...freight };
     if (!['海运整柜','海运拼箱','空运'].includes(empty.freight.transportMode)) empty.freight.transportMode = '海运整柜';
@@ -161,7 +206,7 @@ function createUI(React, ctx, t, css) {
   function Icon({ size = 20 }) {
     return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true }, h('rect', { x: 4, y: 2, width: 16, height: 20, rx: 3 }), h('path', { d: 'M8 7h8M8 11h3M8 16h4m-2-2v4m4-2h3' }));
   }
-  function CountrySelect({ value, disabled, onChange }) {
+  function CountrySelect({ value, disabled, onChange, menuId = 'qw-country-menu' }) {
     const [query, setQuery] = useState(null);
     const [open, setOpen] = useState(false);
     const [active, setActive] = useState(0);
@@ -183,7 +228,7 @@ function createUI(React, ctx, t, css) {
     }
     return h('div', { className: 'qw-country-select' },
       h('input', {
-        type: 'text', value: display, disabled, autoComplete: 'off', role: 'combobox', 'aria-expanded': open, 'aria-autocomplete': 'list', 'aria-controls': 'qw-country-menu',
+        type: 'text', value: display, disabled, autoComplete: 'off', role: 'combobox', 'aria-expanded': open, 'aria-autocomplete': 'list', 'aria-controls': menuId,
         placeholder: t('输入国家中文 / English / 代码'), 'aria-label': t('报价国家 / 地区'),
         onFocus: event => { setOpen(true); setActive(0); if (event.target.select) event.target.select(); },
         onClick: () => setOpen(true),
@@ -197,7 +242,7 @@ function createUI(React, ctx, t, css) {
         onKeyDown,
         onBlur: () => { setOpen(false); setQuery(null); },
       }),
-      open && h('div', { id: 'qw-country-menu', className: 'qw-country-menu', role: 'listbox', 'aria-label': t('报价国家 / 地区'), onMouseDown: event => event.stopPropagation(), onClick: event => event.stopPropagation() },
+      open && h('div', { id: menuId, className: 'qw-country-menu', role: 'listbox', 'aria-label': t('报价国家 / 地区'), onMouseDown: event => event.stopPropagation(), onClick: event => event.stopPropagation() },
         matches.length
           ? matches.map((row, index) => h('div', {
               key: row.code, role: 'option', 'aria-selected': row.code === value, className: `qw-country-option${index === active ? ' qw-active' : ''}`,
@@ -242,14 +287,14 @@ function createUI(React, ctx, t, css) {
       .sort((a, b) => a.rank - b.rank || a.product.name.localeCompare(b.product.name) || a.product.cas.localeCompare(b.product.cas))
       .slice(0, 8);
   }
-  function ProductSearch({ products, onSelect, invalid, label, ...input }) {
+  function ProductSearch({ products, onSelect, invalid, label, menuId = 'qw-product-suggestions', ...input }) {
     const [show, setShow] = useState(false);
     const [active, setActive] = useState(-1);
     const activeRef = useRef(null);
     const display = input.value;
     const matches = show && !input.disabled ? productSuggestions(products, display) : [];
     const expanded = show && !input.disabled && Boolean(productSearchKey(display));
-    const optionId = index => `qw-product-suggestion-${index}`;
+    const optionId = index => `${menuId === 'qw-product-suggestions' ? 'qw-product-suggestion' : `${menuId}-option`}-${index}`;
     useEffect(() => { activeRef.current?.scrollIntoView?.({ block: 'nearest' }); }, [active]);
     function close() { setShow(false); setActive(-1); }
     function choose(product) { close(); onSelect(product); }
@@ -267,7 +312,7 @@ function createUI(React, ctx, t, css) {
     return h('div', { className: 'qw-country-select' },
       h('input', { ...input, value: display, type: 'text', role: 'combobox', autoComplete: 'off', 'aria-label': t(label),
         'aria-invalid': invalid || undefined, 'aria-autocomplete': 'list', 'aria-expanded': expanded,
-        'aria-controls': expanded ? 'qw-product-suggestions' : undefined,
+        'aria-controls': expanded ? menuId : undefined,
         'aria-activedescendant': matches[active] ? optionId(active) : undefined,
         placeholder: t('输入产品名称搜索'), onFocus: () => setShow(true), onClick: () => setShow(true),
         onBlur: close,
@@ -275,16 +320,19 @@ function createUI(React, ctx, t, css) {
       expanded && h('div', { className: 'qw-country-menu qw-product-menu' },
         !matches.length && h('div', { className: 'qw-country-empty', role: 'status' }, t('未找到相似产品，可继续手动输入。')),
         matches.length > 0 && h('div', { className: 'qw-country-empty' }, t('↑↓ 选择 · Enter 确认')),
-        h('div', { id: 'qw-product-suggestions', role: 'listbox', 'aria-label': t('产品推荐') },
+        h('div', { id: menuId, role: 'listbox', 'aria-label': t('产品推荐') },
           matches.map(({ product, rank }, index) => h('div', { id: optionId(index), key: product.cas, role: 'option',
             ref: index === active ? activeRef : undefined, 'aria-selected': index === active,
             className: `qw-country-option qw-product-option${index === active ? ' qw-active' : ''}`,
             onMouseDown: event => event.preventDefault(), onClick: () => choose(product) },
           h('span', null, product.name), h('small', null, `CAS ${product.cas}${rank > 2 ? ` · ${t('相似')}` : ''}`))))));
   }
-  function Fields({ defs, value, onChange, disabled = [], hidden = [], labels = {}, wide = [], spans = {}, className, productLookup, signed = [] }) {
+  function Fields({ defs, value, onChange, disabled = [], hidden = [], labels = {}, wide = [], spans = {}, className, productLookup, countryMenuId, signed = [] }) {
     return h('div', { className: className ? `qw-grid ${className}` : 'qw-grid' }, defs.filter(([id]) => !hidden.includes(id)).map(([id, label, type]) => {
-      const options = Array.isArray(type) ? type.map(x => [x, t(x)]) : null;
+      const options = Array.isArray(type) ? type.map(option => {
+        const [key, text] = Array.isArray(option) ? option : [option, option];
+        return [key, t(text)];
+      }) : null;
       const props = { value: value[id] ?? '', disabled: disabled.includes(id), onChange: e => onChange(id, type === 'number' ? e.target.value === '' ? null : Number(e.target.value) : e.target.value) };
       const classes = [id === 'details' || id === 'quality' || wide.includes(id) ? 'qw-field-wide' : '', spans[id] ? `qw-span-${spans[id]}` : ''].filter(Boolean).join(' ');
       // 结构化单行文本只允许英文/数字/标点；工厂名称可含中文，明细/质量/粘贴原文不受限。
@@ -297,7 +345,7 @@ function createUI(React, ctx, t, css) {
       const control = id === 'product' && productLookup
         ? h(ProductSearch, { ...props, ...productLookup, invalid, label: labels[id] || label })
         : id === 'quoteCountry'
-        ? h(CountrySelect, { value: value[id] ?? '', disabled: disabled.includes(id), onChange: next => onChange(id, next) })
+        ? h(CountrySelect, { value: value[id] ?? '', disabled: disabled.includes(id), onChange: next => onChange(id, next), menuId: countryMenuId })
         : options
           ? h('select', props, options.map(([key, text]) => h('option', { key, value: key }, text)))
           : id === 'details' || id === 'quality'
@@ -313,6 +361,7 @@ function createUI(React, ctx, t, css) {
     const restored = restoredRef.current, calcCache = restored.calc;
     const [db, setDb] = useState(null), [tab, setTab] = useState(restored.tab), [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
     const [mode, setMode] = useState(restored.calc.mode), [v, setV] = useState(restored.calc.drafts[restored.calc.mode]);
+    const [containerState, setContainerState] = useState(restored.container);
     const [factory, setFactory] = useState(restored.factory.form), [freight, setFreight] = useState(restored.freight);
     const [raw, setRaw] = useState(restored.factory.raw), [pending, setPending] = useState(restored.factory.pending), [index, setIndex] = useState(restored.factory.index), [selected, setSelected] = useState(restored.selected), [selectedHistory, setSelectedHistory] = useState(restored.selectedHistory), [historySource, setHistorySource] = useState(restored.historySource), [source, setSource] = useState(restored.calc.sources[restored.calc.mode]);
     const [parseModel, setParseModel] = useState(null), [parsing, setParsing] = useState(false);
@@ -334,12 +383,12 @@ function createUI(React, ctx, t, css) {
         factory: { form: factory, raw, pending, index, editing },
         calc: calcCache,
         freight, product, productEditing, catalogSearch, historyFilter,
-        selected, selectedHistory, historySource,
+        selected, selectedHistory, historySource, container: containerState,
         savedAt: Date.now(),
       };
       draftSnapshot.current = draft;
       writeDraft(draft);
-    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource]);
+    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource, containerState]);
     // 离开工作台时刷新时间戳：之后 5 分钟内回来仍能恢复，超时才清空。
     useEffect(() => () => { if (draftSnapshot.current) writeDraft({ ...draftSnapshot.current, savedAt: Date.now() }); }, []);
     function casFields(old, value, key, scope) {
@@ -907,9 +956,310 @@ function createUI(React, ctx, t, css) {
         return { ...casFields(values, cas, 'product', 'calc'), product: name };
       });
     }
+    const containerHeadingRef = useRef(null);
+    const focusContainer = useRef(false);
+    useEffect(() => {
+      if (tab === 'container' && focusContainer.current) {
+        focusContainer.current = false;
+        containerHeadingRef.current?.focus();
+      }
+    }, [tab, containerState]);
+    function updateContainer(update) {
+      setContainerState(old => ({ ...old, dirty: true, form: update(old.form) }));
+    }
+    function updateContainerItem(key, update) {
+      updateContainer(form => ({ ...form, items: form.items.map(item => item.draftKey === key ? update(item) : item) }));
+    }
+    function changeContainer(key, value) {
+      updateContainer(form => ({
+        ...form, [key]: value,
+        ...(containerChargeKeys.includes(key) && value !== form[key] ? { freightSource: undefined } : {}),
+      }));
+    }
+    function chooseContainerFreight(rows, id) {
+      const row = rows.find(item => item.id === id);
+      if (!row) {
+        updateContainer(form => ({ ...form, freightSource: undefined }));
+        return;
+      }
+      updateContainer(form => ({ ...form, ...freightRoute(row), containerType: freightBasis(row), sea: row.sea, seaMax: row.sea, local: row.local, freightSource: row }));
+    }
+    function changeContainerMode(key, mode) {
+      updateContainerItem(key, item => {
+        if (item.mode === mode) return item;
+        const defaultsForMode = blankCalc(mode);
+        const values = { ...item.values, buy: null, fx: defaultsForMode.fx, receive: item.values.receive ?? defaultsForMode.receive };
+        return { ...item, mode, values, actualCost: null, factory: undefined };
+      });
+    }
+    function resetContainerProductCosts(item) {
+      return {
+        ...item, factory: undefined, gross: null, volume: null, share: null,
+        directSea: null, directLocal: null, directNote: '', actualCost: null,
+        values: { ...item.values, buy: null, qty: null, sell: null, tax: defaults.tax, rebate: defaults.rebate },
+      };
+    }
+    function newContainerIdentity(values, cas, name) {
+      const oldCas = normalizeCas(values.cas), newCas = normalizeCas(cas);
+      const oldName = values.product?.trim().toLowerCase(), newName = name?.trim().toLowerCase();
+      return Boolean((oldCas && oldCas !== newCas) || (oldName && oldName !== newName));
+    }
+    function setContainerProduct(item, cas, name) {
+      const key = normalizeCas(cas);
+      const product = key && products.find(row => normalizeCas(row.cas) === key);
+      const productName = name ?? product?.name ?? item.values.product;
+      const previous = newContainerIdentity(item.values, cas, productName) ? resetContainerProductCosts(item) : item;
+      const values = { ...previous.values, cas, product: productName };
+      if (Number.isFinite(product?.tax)) values.tax = product.tax;
+      if (Number.isFinite(product?.rebate)) values.rebate = product.rebate;
+      return { ...previous, values };
+    }
+    function changeContainerValue(key, field, value) {
+      updateContainerItem(key, item => {
+        if (field === 'cas') return setContainerProduct(item, value);
+        const values = { ...item.values, [field]: value };
+        if (field === 'product' && item.factory && value.trim().toLowerCase() !== item.values.product?.trim().toLowerCase()) {
+          const reset = resetContainerProductCosts(item);
+          return { ...reset, values: { ...reset.values, product: value } };
+        }
+        if (['quoteCountry','creditMonths','creditPayment'].includes(field)) values.credit = lookupCreditRate(values.quoteCountry, values.creditMonths, values.creditPayment)?.rate ?? null;
+        if (field === 'creditMonths' && !item.monthsManual && Number.isFinite(value)) values.months = value;
+        return { ...item, values, monthsManual: item.monthsManual || field === 'months' };
+      });
+    }
+    function chooseContainerProductSource(key, selection) {
+      const separator = selection.indexOf(':');
+      const source = selection.slice(0, separator), id = selection.slice(separator + 1);
+      if (source === 'factory') {
+        const factory = db?.factories.find(row => row.id === id && usableFactory(row));
+        if (!factory) return;
+        updateContainerItem(key, item => {
+          const mode = factory.currency === 'RMB' ? 'rmb' : 'usd';
+          const sameMode = item.mode === mode;
+          const cas = normalizeCas(factory.cas);
+          const previous = newContainerIdentity(item.values, cas, factory.name) ? resetContainerProductCosts(item) : item;
+          const quantity = factoryQuantityKg(factory.quantity, factory.unit);
+          const values = {
+            ...previous.values, product: factory.name, cas, qty: quantity ?? previous.values.qty,
+            buy: Number(factory.price) / (factory.unit === '吨' ? 1000 : 1),
+            fx: sameMode ? previous.values.fx : blankCalc(mode).fx,
+            tax: Number.isFinite(factory.tax) ? factory.tax : defaults.tax,
+            rebate: Number.isFinite(factory.rebate) ? factory.rebate : null,
+          };
+          return { ...previous, mode, values, factory, actualCost: null };
+        });
+      }
+      if (source === 'history') {
+        const row = db?.history.find(record => record.id === id);
+        if (!row) return;
+        const values = historyValues(row), factory = factoryForHistory(row) ?? undefined;
+        updateContainer(form => {
+          const common = Object.fromEntries(containerCommonKeys.map(field => [field, form[field] && form[field] !== '待确认' ? form[field] : values[field] || form[field]]));
+          const items = form.items.map(item => {
+            if (item.draftKey !== key) return item;
+            const previous = newContainerIdentity(item.values, values.cas, values.product) ? resetContainerProductCosts(item) : item;
+            return { ...containerItem({ ...previous, mode: row.mode, values, factory, actualCost: null, monthsManual: Number.isFinite(values.months) }), draftKey: key };
+          });
+          return { ...form, ...common, items };
+        });
+      }
+    }
+    function openContainer(row, duplicate = false, sample = false) {
+      if (!duplicate && row?.id && row.id === containerState.id) {
+        containerHeadingRef.current?.focus();
+        return;
+      }
+      if (containerState.dirty && !window.confirm(t('当前同柜草稿有未保存的修改。放弃修改并继续？'))) return;
+      focusContainer.current = true;
+      setContainerState(containerDraft(sample ? containerSample : row?.container, duplicate ? null : row?.id, duplicate || sample));
+      setError('');
+      setMessage(sample ? t('已载入同柜样例。') : duplicate ? t('已复制为新方案草稿。') : '');
+    }
+    async function saveContainer(container, id) {
+      const savedForm = containerState.form;
+      const previousIds = new Set(db.containers?.map(row => row.id));
+      const next = await api({ action: 'containerSave', container, revision: db.revision, ...(id ? { id } : {}) });
+      setDb(next);
+      const savedId = id ?? next.containers?.find(row => !previousIds.has(row.id))?.id;
+      if (savedId) setContainerState(old => ({ ...old, id: savedId, dirty: old.form !== savedForm }));
+      setMessage(t(id ? '已更新同柜方案。' : '已保存同柜方案。'));
+    }
+    function deleteContainer(row) {
+      if (!window.confirm(t('删除这条同柜方案？'))) return;
+      run(async () => {
+        const next = await api({ action: 'containerDelete', id: row.id, revision: db.revision });
+        setDb(next);
+        setContainerState(old => old.id === row.id ? { ...old, id: null } : old);
+        setMessage(t('已删除同柜方案。'));
+      });
+    }
+    function containerProductForm(item, index, basis, factories, history) {
+      const { draftKey: key, mode, values } = item;
+      const hidden = mode === 'own' ? ['buy','fx'] : mode === 'rmb' ? ['receive'] : ['tax','rebate'];
+      const productLookup = { products, menuId: `qw-container-product-${key}`, onSelect: row => updateContainerItem(key, old => setContainerProduct(old, normalizeCas(row.cas), row.name)) };
+      const rate = lookupCreditRate(values.quoteCountry, values.creditMonths, values.creditPayment);
+      const onRowChange = (field, value) => updateContainerItem(key, old => ({ ...old, [field]: value }));
+      const onValueChange = (field, value) => changeContainerValue(key, field, value);
+      return h('section', { key, className: 'qw-container-product' },
+        h('div', { className: 'qw-card-head' }, h('h3', null, `${t('产品')} ${index + 1}`),
+          button('移除产品', () => updateContainer(form => ({ ...form, items: form.items.filter(row => row.draftKey !== key) })), {
+            disabled: busy || containerState.form.items.length < 2, 'aria-label': `${t('移除产品')} ${index + 1}`,
+          })),
+        h('div', { className: 'qw-container-source-fields' },
+          h('label', null, h('span', null, t('核算方式')), h('select', { value: mode, onChange: e => changeContainerMode(key, e.target.value) },
+            calcModes.map(mode => h('option', { key: mode, value: mode }, t(modeLabels[mode]))))),
+          h('label', null, h('span', null, t('由已保存记录带入')), h('select', { value: '', onChange: e => chooseContainerProductSource(key, e.target.value), disabled: !factories.length && !history.length },
+            h('option', { value: '' }, t(factories.length || history.length ? '选择工厂报价或核算记录' : '暂无可带入的记录，可手动填写')),
+            factories.length > 0 && h('optgroup', { label: t('工厂报价') }, factories.map(row => h('option', { key: row.id, value: `factory:${row.id}` }, `${row.name} · ${row.factory || t('未填写工厂')} · ${row.price} ${row.currency}/${row.unit} · ${row.quoteDate || t('日期未记录')}`))),
+            history.length > 0 && h('optgroup', { label: t('核算记录') }, history.map(row => h('option', { key: row.id, value: `history:${row.id}` }, `${row.values.product} · ${row.values.customer || t('未填写客户')} · ${t(modeLabels[row.mode])} · ${timestamp(row.date)}`)))))),
+        item.factory && h('div', { className: 'qw-container-linked' }, note(`${t('工厂报价')} · ${item.factory.factory || item.factory.name || '—'}${item.factory.packing ? ` · ${item.factory.packing}` : ''}`),
+          button('解除工厂关联', () => onRowChange('factory', undefined))),
+        h(Fields, { defs: containerRowFields.slice(0, 4), value: values, onChange: onValueChange, labels: { qty: '净重 kg' }, productLookup }),
+        h(Fields, { defs: containerRowFields.slice(4), value: item, onChange: onRowChange,
+          hidden: basis !== 'manual' && item.share == null ? ['share'] : [], signed: mode === 'usd' ? ['directSea'] : [] }),
+        h('label', { className: 'qw-container-direct-note' }, h('span', null, t('专属费用备注')), h('input', { value: item.directNote ?? '', onChange: e => onRowChange('directNote', e.target.value) })),
+        h('details', { className: 'qw-container-cost-fields', open: true }, h('summary', null, t('采购、汇率与费率')),
+          h(Fields, { defs: containerItemCostFields, value: values, onChange: onValueChange, hidden, countryMenuId: `qw-container-country-${key}`,
+            labels: { buy: mode === 'rmb' ? '含税采购单价 RMB/kg' : '采购单价 USD/kg', fx: mode === 'rmb' ? '收汇汇率 RMB/USD' : '买汇 / 成本汇率 RMB/USD' } }),
+          mode === 'own' && h(Fields, { defs: [['actualCost','实际工厂成本 USD/kg（选填）','number']], value: item, onChange: onRowChange }),
+          note(rate ? `${rate.group} 类 · ${rate.period} · 表列 ${rate.rate.toFixed(3)}%` : t('选择国家、账期和付款方式可查信保费率，也可手动填写。')),
+          mode === 'own' && note(t('填写实际工厂成本后可计算该产品利润。'))));
+    }
+    const containerMoneyRange = (min, max) => Number.isFinite(min) && Number.isFinite(max) ? range(min, max) : fmt(min);
+    const containerPercentRange = (min, max) => Number.isFinite(min) && Number.isFinite(max) ? range(min, max, n => `${fmt(n * 100)}%`) : '—';
+    function containerMetrics(rows) {
+      return h('dl', { className: 'qw-container-metrics' }, rows.map(([label, value]) => h('div', { key: label }, h('dt', null, t(label)), h('dd', null, value))));
+    }
+    function containerItemResult(item, draftItem, index) {
+      const { allocation, values, mode, result, highFreightResult, profit, highProfit } = item;
+      const qty = values.qty;
+      const perKg = n => qty > 0 && Number.isFinite(n) ? n / qty : null;
+      const cfr = result?.landed ?? cfrCost(values, mode);
+      const highCfr = highFreightResult?.landed ?? cfrCost({ ...values, sea: values.seaMax }, mode);
+      const revenue = qty * values.sell;
+      const cost = profit == null ? null : revenue - profit;
+      const highCost = highProfit == null ? null : revenue - highProfit;
+      const salesMargin = amount => Number.isFinite(amount) && revenue > 0 ? amount / revenue : null;
+      const rows = [
+        ['公共国际运费 USD', containerMoneyRange(allocation.sea, allocation.seaMax)],
+        ['公共国内费用 RMB', fmt(allocation.local)],
+        ['专属国际 / 国内费用', `USD ${fmt(allocation.directSea)} / RMB ${fmt(allocation.directLocal)}`],
+        ['实际计入国际运费 USD/kg', containerMoneyRange(perKg(values.sea), perKg(values.seaMax))],
+        ['实际计入国内费用 RMB/kg', fmt(perKg(values.local))],
+        ...(mode === 'own' ? [
+          ['美元不含税倒推价 USD/kg', containerMoneyRange(result?.unit, highFreightResult?.unit)],
+          ['人民币含税倒推价 RMB/kg', containerMoneyRange(result?.rmb, highFreightResult?.rmb)],
+        ] : [['C&F 成本 USD/kg', containerMoneyRange(cfr, highCfr)]]),
+        ['总成本（含保险和利息）USD/kg', containerMoneyRange(perKg(cost), perKg(highCost))],
+        ['总成本（含保险和利息）USD', containerMoneyRange(cost, highCost)],
+        ['预计利润 USD/kg', containerMoneyRange(perKg(profit), perKg(highProfit))],
+        ['预计利润 USD', containerMoneyRange(profit, highProfit)],
+        ['销售利润率', containerPercentRange(salesMargin(profit), salesMargin(highProfit))],
+      ];
+      return h('section', { key: draftItem.draftKey, className: 'qw-container-result-item' },
+        h('div', { className: 'qw-card-head' }, h('h3', null, values.product?.trim() || `${t('产品')} ${index + 1}`),
+          h('span', { className: 'qw-badge' }, `${t('分摊')} ${fmt(allocation.share)}%`)),
+        containerMetrics(rows),
+        !result ? note(t('请补齐数量、售价、适用的采购成本、汇率及各项费率。无费用的项目可填 0。')) : mode === 'own' && profit == null ? note(t('补填实际工厂成本后可显示总成本及利润。')) : null);
+    }
+    function pageContainer() {
+      const { form } = containerState;
+      const container = containerPayload(form);
+      const plans = db?.containers ?? [];
+      const id = !db || plans.some(row => row.id === containerState.id) ? containerState.id : null;
+      const factories = db?.factories.filter(usableFactory) ?? [];
+      const history = db?.history.filter(row => calcModes.includes(row.mode)) ?? [];
+      const freightChoices = db?.freights.filter(row => {
+        const { origin, destination } = freightRoute(row);
+        return row.transportMode === '海运整柜' && origin && destination && freightContainerTypes.includes(freightBasis(row)) && averageFreights([row]);
+      }) ?? [];
+      const freightId = form.freightSource?.id || '';
+      const freightFieldsToMatch = ['agent','valid','sea','local'];
+      const detachedFreight = form.freightSource && !freightChoices.some(row => row.id === freightId
+        && freightFieldsToMatch.every(field => row[field] === form.freightSource[field])
+        && freightBasis(row) === freightBasis(form.freightSource)
+        && ['origin','destination'].every(field => freightRoute(row)[field] === freightRoute(form.freightSource)[field]));
+      const freightValue = detachedFreight ? `snapshot:${freightId}` : freightId;
+      let result, issue;
+      try { result = calculateContainer(container); }
+      catch (error) { issue = error.message; }
+      const totals = result?.totals;
+      const missingResult = result?.items.findIndex(item => !item.result) ?? -1;
+      const missingName = form.items.findIndex(item => !item.values.product?.trim());
+      const invalidTextItem = form.items.findIndex(item => invalidText(basic, item.values).length > 0);
+      const badCommonText = !englishText(form.etd) || invalidText(containerFields, form).length > 0;
+      const saveIssue = !result ? issue || '请先补齐分摊所需数据。'
+        : missingName >= 0 ? `请填写产品 ${missingName + 1} 的名称。`
+          : missingResult >= 0 ? `请补齐产品 ${missingResult + 1} 的核算数据。`
+            : invalidTextItem >= 0 || badCommonText ? '请修改表单中的文本格式。' : '';
+      const exportIssue = saveIssue || (!form.customer?.trim() ? '请填写客户名称后输出报价单。' : '');
+      const basisHelp = form.basis === 'manual' ? '每个产品填写百分比，合计须为 100%。' : ['auto','volume'].includes(form.basis)
+        ? '所有产品均有体积时按体积分摊。如有缺漏，且所有产品均有毛重，则按毛重分摊。毛重也有缺漏时，所有产品统一按净重分摊。' : '';
+      const internationalBorne = ['FOB','FCA','EXW'].includes(form.customerTerm) && (form.sea > 0 || form.seaMax > 0 || form.items.some(item => item.directSea > 0));
+      const qtyComplete = form.items.every(item => Number.isFinite(item.values.qty) && item.values.qty > 0);
+      const salesComplete = qtyComplete && form.items.every(item => Number.isFinite(item.values.sell) && item.values.sell >= 0);
+      const totalCost = (value, profit) => Number.isFinite(value) && Number.isFinite(profit) ? value - profit : null;
+      return h('div', { className: 'qw-body qw-container-layout' },
+        h('section', { className: 'qw-card qw-form' },
+          h('div', { className: 'qw-card-head' }, h('h2', { ref: containerHeadingRef, tabIndex: -1 }, t('同柜核算')),
+            h('div', { className: 'qw-toolbar' }, button('载入同柜样例', () => openContainer(null, false, true)), button('新建方案', () => openContainer()))),
+          id && note(t('正在编辑已保存方案。')),
+          h('div', { className: 'qw-section' }, h('h3', null, t('客户与订舱信息')),
+            h(Fields, { defs: containerFields.slice(0, 4), value: form, onChange: changeContainer }),
+            h('label', { className: 'qw-container-freight-source' }, h('span', null, t('货代报价来源（选填）')),
+              h('select', { value: freightValue, onChange: e => { if (e.target.value !== freightValue) chooseContainerFreight(freightChoices, e.target.value); } },
+                h('option', { value: '' }, t(freightChoices.length ? '手动填写柜型、航线及费用' : '暂无有效整柜报价，可手动填写')),
+                detachedFreight && h('option', { value: freightValue }, `${form.freightSource.agent || t('原货代')} · ${t('已保存的报价快照')}`),
+                freightChoices.map(row => {
+                  const { origin, destination } = freightRoute(row);
+                  return h('option', { key: row.id, value: row.id }, `${row.agent} · ${origin} → ${destination} · ${freightBasis(row)} · USD ${fmt(row.sea)} / RMB ${fmt(row.local)} · ${t('有效至')} ${row.valid}`);
+                }))),
+            detachedFreight && note(t('当前方案保留此前带入的货代报价；可从列表改选有效报价。')),
+            h(Fields, { defs: containerFields.slice(4), value: form, onChange: changeContainer, signed: ['sea','seaMax'] }),
+            basisHelp && note(t(basisHelp)),
+            note(t('最高国际运费留空时按最低值计算，无柜级费用请填 0。')),
+            internationalBorne && h('p', { className: 'qw-container-issue' }, t('FOB、FCA、EXW 条款下，请确认公共运费和专属运费只计入我方实际承担的金额。')),
+            note(t('柜级费用填写各产品共同分摊的金额；仅由单个产品承担的费用填在该产品下。'))),
+          h('div', { className: 'qw-section qw-container-products' },
+            form.items.map((item, index) => containerProductForm(item, index, form.basis, factories, history)),
+            button('添加产品', () => updateContainer(old => ({ ...old, items: [...old.items, containerItem()] })))),
+          h('div', { className: 'qw-form-foot' },
+            button(id ? '更新方案' : '保存方案', () => run(() => saveContainer(container, id)), { className: 'qw-primary', disabled: busy || !db || Boolean(saveIssue) }),
+            id && button('另存为新方案', () => run(() => saveContainer(container, null)), { disabled: busy || !db || Boolean(saveIssue) }),
+            note(t(!db ? '连接记录服务后可保存方案。' : saveIssue || '保存后可从右侧方案列表重新打开。')))),
+        h('aside', { className: 'qw-container-side' },
+          card('分摊与利润',
+            h('div', { className: 'qw-export-bar' },
+              button('输出同柜报价单', () => run(async () => downloadQuotation(await api({ action: 'containerQuotation', container, includeCosting }))), {
+                className: 'qw-primary qw-export-button', disabled: busy || Boolean(exportIssue),
+              }), costingOption(), note(t(exportIssue || '生成可编辑的英文 Excel 报价单。'))),
+            issue && h('p', { className: 'qw-container-issue', role: 'status' }, issue),
+            result && h('div', { className: 'qw-container-preview' },
+              h('div', { className: 'qw-container-basis' }, h('span', null, t('实际分摊方式')), h('strong', null, t(containerBasisLabels[result.basis])),
+                form.basis !== 'auto' && form.basis !== result.basis && h('span', null, t('已按可用数据切换'))),
+              containerMetrics([
+                ['柜级公共国际运费 USD', containerMoneyRange(totals.sea, totals.seaMax)],
+                ['柜级公共国内费用 RMB', fmt(totals.local)],
+                ['产品专属国际 / 国内费用合计', `USD ${fmt(totals.directSea)} / RMB ${fmt(totals.directLocal)}`],
+                ['总净重 kg', qtyComplete ? fmt(totals.qty) : '—'], ['销售总额 USD', salesComplete ? fmt(totals.revenue) : '—'],
+                ['整柜总成本（含保险和利息）USD', containerMoneyRange(totalCost(totals.revenue, totals.profit), totalCost(totals.revenue, totals.highProfit))],
+                ['整柜预计利润 USD', containerMoneyRange(totals.profit, totals.highProfit)],
+                ['整柜销售利润率', containerPercentRange(totals.margin, totals.highMargin)],
+              ]),
+              note(t('结果区间按最低和最高国际运费计算。柜级利润率以销售额为分母。')),
+              totals.profit == null && note(t('各产品均能计算利润后，显示整柜总成本及利润。')),
+              result.items.map((item, index) => containerItemResult(item, form.items[index], index)))),
+          card('已保存的同柜方案',
+            !plans.length && note(t(db ? '暂无已保存方案。' : '连接记录服务后可查看已保存方案。')),
+            plans.map(row => h('article', { className: 'qw-item', key: row.id },
+              h('div', { className: 'qw-item-main' }, h('h3', null, row.container.customer || t('未填写客户'), row.id === id && h('span', { className: 'qw-badge' }, t('当前方案'))),
+                h('p', { className: 'qw-item-meta' }, [row.container.origin, row.container.destination].filter(Boolean).join(' → '), ' · ', row.container.containerType || t('未填写柜型'), ' · ', timestamp(row.date)),
+                h('p', { className: 'qw-item-meta' }, row.container.items.map(item => item.values.product).filter(Boolean).join(' / '))),
+              h('div', { className: 'qw-item-actions' }, button('打开', () => openContainer(row)), button('复制', () => openContainer(row, true)), button('删除', () => deleteContainer(row))))))));
+    }
     function pageCalc() {
       const productLookup = { products, onSelect: selectCalcProduct };
-      const pick = (defs, ids) => ids.map(id => defs.find(([key]) => key === id)).filter(Boolean);
+      const pick = pickFields;
       const section = (title, ...children) => h('div', { className: 'qw-section' }, h('h3', null, t(title)), ...children);
       const productFields = pick([...basic, ...costs], ['product', 'cas', 'tax', 'rebate']);
       const factoryField = ['factory', '工厂', 'text'];
@@ -971,7 +1321,8 @@ function createUI(React, ctx, t, css) {
             note('沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。'))));
     }
     let body;
-    if (!db) body = h('div', { className: 'qw-body qw-single' }, card('报价工作台', note('正在加载报价记录…')));
+    if (tab === 'container') body = pageContainer();
+    else if (!db) body = h('div', { className: 'qw-body qw-single' }, card('报价工作台', note('正在加载报价记录…')));
     else if (tab === 'factory') body = pageFactory();
     else if (tab === 'freight') body = pageFreight();
     else if (tab === 'history') body = pageHistory();
@@ -990,7 +1341,7 @@ function createUI(React, ctx, t, css) {
           button('导出备份', () => run(exportBackup), { disabled: busy || !db }),
           button('导入备份', () => fileInput.current.click(), { disabled: busy || !db }),
           h('input', { ref: fileInput, hidden: true, type: 'file', accept: '.json,application/json', onChange: importBackup }))),
-      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
+      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
       (error || message) && h('div', { className: 'qw-alerts' }, error && h('p', { className: 'qw-error', role: 'alert' }, error), message && h('p', { className: 'qw-status', role: 'status' }, message)),
       sync?.conflicts?.length ? h('div', { className: 'qw-alerts' }, h('p', { className: 'qw-error', role: 'alert' }, t('检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：')),
         sync.conflicts.map(c => h('div', { key: `${c.kind}:${c.id}`, className: 'qw-conflict' },

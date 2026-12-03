@@ -25,13 +25,14 @@ export async function apply(ctx, config) {
     freights: z.array(z.record(z.string(), z.unknown())),
     history: z.array(z.record(z.string(), z.unknown())),
     products: z.array(z.record(z.string(), z.unknown())).default([]),
+    containers: z.array(z.record(z.string(), z.unknown())).default([]),
     settings: z.object({ provider: z.string().min(1), model: z.string().min(1) }).nullable().default(null),
   }).superRefine((value, context) => {
     try { validateDatabase(value); } catch (error) { context.addIssue({ code: 'custom', message: error.message }); }
   });
   const domain = await ctx.storageDomain.open({
     name: 'quote_workbench', version: 1, tables: {},
-    global: { schema: dbSchema, initial: { revision: 0, factories: [], freights: [], history: [], products: [], settings: null } },
+    global: { schema: dbSchema, initial: { revision: 0, factories: [], freights: [], history: [], products: [], containers: [], settings: null } },
   });
   ctx.effect(() => () => domain.close());
   const defaultSelection = () => {
@@ -41,11 +42,36 @@ export async function apply(ctx, config) {
     } catch { return null; }
   };
 
+  // 飞书只写四类已同步记录。网络请求期间可能保存同柜方案，落盘时保留最新的本地字段。
+  const syncedKinds = ['factories', 'freights', 'history', 'products'];
+  let storageTail = Promise.resolve();
+  const persist = update => {
+    const task = storageTail.then(async () => {
+      const next = update(domain.global.get());
+      await domain.global.set(next);
+      return next;
+    });
+    storageTail = task.catch(() => {});
+    return task;
+  };
+  const storage = {
+    get: () => domain.global.get(),
+    set: value => persist(() => value),
+    setContainers: (containers, revision) => persist(current => ({ ...current, containers, revision })),
+  };
+  const syncStorage = {
+    get: storage.get,
+    set: value => persist(current => ({
+      ...current,
+      ...Object.fromEntries(syncedKinds.map(kind => [kind, value[kind]])),
+    })),
+  };
+
   // 同步上下文：FeishuSync 借此访问本地库、凭据、配置编辑与待同步/冲突状态。
   const pending = new Map([['factories', new Set()], ['freights', new Set()], ['history', new Set()], ['products', new Set()]]);
   const deleted = new Map([['factories', new Set()], ['freights', new Set()], ['history', new Set()], ['products', new Set()]]);
   const syncCtx = {
-    storage: domain.global,
+    storage: syncStorage,
     storageDomain: domain,
     credentials: ctx.credentials,
     configEditor: ctx.get('configEditor'),
@@ -56,7 +82,7 @@ export async function apply(ctx, config) {
     conflicts: [],
   };
   const sync = new FeishuSync(syncCtx, config);
-  const service = new QuoteWorkbench(domain.global, ctx.llm, defaultSelection, sync);
+  const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection, sync);
 
   // 启动后做一次全量拉取（配置完整时），并每约 2 分钟增量拉取；定时器随插件卸载清理。
   ctx.effect(() => {
@@ -120,21 +146,22 @@ export async function apply(ctx, config) {
   }));
   ctx.effect(() => ctx.tools.register({
     name: 'quote_workbench',
-    description: '管理报价工作台的工厂报价、货代报价、核算记录和产品目录，或用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。import 替换全部记录。写入前先读取记录，取得 revision。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。syncStatus/syncSetup/syncNow/syncResolve/syncAuthUrl/syncAuth/syncLogout 管理飞书同步：采用飞书用户身份（OAuth 个人授权）；setup 保存应用凭据与 app_token 并建表，authUrl 生成授权链接、auth 用授权码换用户令牌、logout 退出授权，now 执行一次全量拉取加推送，resolve 按字段解决冲突（本地优先）。',
+    description: '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。import 替换全部记录。写入前先读取记录，取得 revision。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。syncStatus/syncSetup/syncNow/syncResolve/syncAuthUrl/syncAuth/syncLogout 管理飞书同步：采用飞书用户身份（OAuth 个人授权）；setup 保存应用凭据与 app_token 并建表，authUrl 生成授权链接、auth 用授权码换用户令牌、logout 退出授权，now 执行一次全量拉取加推送，resolve 按字段解决冲突（本地优先）。',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','add','update','delete','import','syncStatus','syncSetup','syncNow','syncResolve','syncAuthUrl','syncAuth','syncLogout','syncInspect','syncEnsureTables','syncSample'] },
+        action: { type: 'string', enum: ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','containerCalculate','containerSave','containerDelete','containerQuotation','add','update','delete','import','syncStatus','syncSetup','syncNow','syncResolve','syncAuthUrl','syncAuth','syncLogout','syncInspect','syncEnsureTables','syncSample'] },
         kind: { type: 'string', enum: ['factories','freights','history','products'], description: 'add/delete 的记录类型；update 支持 factories、products 和 history。' },
-        revision: { type: 'integer', description: 'add/update/delete/import/saveSettings 必填，使用最新 list 返回的 revision。' },
-        id: { type: 'string', description: 'update/delete 的记录 id；syncResolve 的冲突记录 id。' },
+        revision: { type: 'integer', description: '写入业务记录、同柜方案或解析设置时必填，使用最新 list 返回的 revision。' },
+        id: { type: 'string', description: 'update/delete/containerDelete 的记录 id；containerSave 提供 id 时更新原方案；syncResolve 的冲突记录 id。' },
         record: { type: 'object', additionalProperties: true, description: 'add/update 的记录；字段见 schema。products 传 name 和 cas，可选 hazard（货物危险性）、tax、rebate；product update 保留 id。history update 传 mode 和 values，服务端重算结果并保留原记录 id 和日期。工厂 update 保留 id 和 createdAt。货代报价传 agent、origin、destination、transportMode、valid、sea、local；整柜再传 containerType，拼箱/空运再传 quantity 和 quantityUnit；拼箱可选传 bulky（是/否），bulky 为「是」时须传 volume（CBM）。history 传 mode 和 values，结果由服务计算；customerTerm 为对客条款，旧 term 不作为对客条款。' },
         override: { type: 'boolean', description: 'products add 时，若该 CAS 已由报价或核算派生，可传 true 保存手工目录覆盖。' },
-        data: { type: 'object', additionalProperties: true, description: 'import 的完整备份，包含 factories、freights、history、products 数组；旧备份缺少 products 时默认为空；旧货代报价的 route/basis 仍可导入；替换现有记录。' },
+        data: { type: 'object', additionalProperties: true, description: 'import 的完整备份，包含 factories、freights、history、products、containers 数组；旧备份缺少 products 或 containers 时默认为空；旧货代报价的 route/basis 仍可导入；替换现有记录。' },
         mode: { type: 'string', enum: ['rmb','usd','own'], description: 'calculate 的核算模式。' },
         values: { type: 'object', additionalProperties: true, description: 'calculate 的数值，字段见 schema；RMB 需 seaMax 和 rebate，自有工厂倒推需 receive、seaMax、tax 和 rebate。' },
         items: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'quotation 的多产品数组，每项传 mode、values 和 factoryId 或 factory；同一客户才能合并。' },
-        includeCosting: { type: 'boolean', description: 'quotation 是否包含内部成本数据；默认 true，false 时只生成客户 Quotation。' },
+        container: { type: 'object', additionalProperties: true, description: '同柜方案。传 basis（auto/net/gross/volume/manual）、customer、customerTerm、place、etd、origin、destination、containerType、sea、seaMax、local，以及 items。每项含 mode、values（qty 为销售净重）、可选 factory、gross（kg）、volume（CBM）、share（百分数）、directSea、directLocal、directNote、actualCost（自有工厂 USD/kg）。' },
+        includeCosting: { type: 'boolean', description: 'quotation 或 containerQuotation 是否包含内部成本数据；默认 true，false 时只生成客户 Quotation。' },
         factoryId: { type: 'string', description: 'quotation 可选关联的已保存工厂报价 id，用于展示工厂、规格包装和交期。' },
         raw: { type: 'string', description: 'parse 的报价文本或从 Excel 复制的制表符表格。' },
         provider: { type: 'string', description: 'saveSettings 的模型提供方 id，与 model 一起省略表示跟随 Harness 默认模型。' },

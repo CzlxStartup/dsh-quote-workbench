@@ -234,6 +234,141 @@ function validateCalculation(v, mode) {
   if (mode === 'own' && v.rebate - v.tax >= 100) return false; // 退税率不能达到 100% + 增值税率
   return true;
 }
+const containerBases = ['auto', 'net', 'gross', 'volume', 'manual'];
+const containerCommonFields = ['customer', 'customerTerm', 'place', 'etd', 'origin', 'destination', 'containerType'];
+
+function containerCents(amount, label, valid = nonnegative) {
+  if (!valid(amount)) throw new Error(`${label}须为有效金额，无费用填 0。`);
+  // Shift the decimal before rounding so amounts such as 1.005 round to 101 cents.
+  const [digits, exponent = '0'] = String(Math.abs(amount)).split('e');
+  const cents = Math.round(Number(`${digits}e${Number(exponent) + 2}`));
+  if (!Number.isSafeInteger(cents)) throw new Error(`${label}超出可核算范围。`);
+  return cents && amount < 0 ? -cents : cents;
+}
+
+function allocateCents(amount, weights, totalWeight) {
+  let cumulativeWeight = 0;
+  let previous = 0;
+  const magnitude = Math.abs(amount);
+  return weights.map((weight, index) => {
+    cumulativeWeight += weight;
+    const cumulative = index === weights.length - 1 ? magnitude : Math.round(magnitude * (cumulativeWeight / totalWeight));
+    const cents = cumulative - previous;
+    previous = cumulative;
+    return cents && amount < 0 ? -cents : cents;
+  });
+}
+
+/** Allocate common FCL costs and preview the existing calculations for each product. */
+function calculateContainer(container) {
+  if (!object(container)) throw new Error('同柜核算须为有效对象。');
+  const { items } = container;
+  let basis = container.basis ?? 'auto';
+  if (!containerBases.includes(basis)) throw new Error('请选择有效的同柜费用分摊方式。');
+  if (!Array.isArray(items) || !items.length) throw new Error('同柜核算至少需要一条产品明细。');
+  const seaMaxAmount = container.seaMax ?? container.sea;
+  const sea = containerCents(container.sea, '整柜国际运费', Number.isFinite);
+  const seaMax = containerCents(seaMaxAmount, '整柜最高国际运费', Number.isFinite);
+  const local = containerCents(container.local, '整柜国内费用');
+  if (seaMaxAmount < container.sea) throw new Error('整柜最高国际运费不能低于国际运费。');
+  if (!Number.isSafeInteger(seaMax - sea)) throw new Error('整柜国际运费差额超出可核算范围。');
+
+  const directFees = Array.from(items, (item, index) => {
+    const label = `第 ${index + 1} 条产品`;
+    if (!object(item) || !object(item.values) || !modes.includes(item.mode)) throw new Error(`${label}须包含有效核算模式和核算数据。`);
+    for (const [value, field] of [[item.values.qty, '净重（kg）'], [item.gross, '毛重（kg）'], [item.volume, '体积（CBM）']]) {
+      if (value != null && !positive(value)) throw new Error(`${label}的${field}须为正数。`);
+    }
+    if (item.share != null && !validRebate(item.share)) throw new Error(`${label}的手工分摊比例须为 0–100%。`);
+    if (item.actualCost != null && !nonnegative(item.actualCost)) throw new Error(`${label}的实际成本（USD/kg）须为非负数。`);
+    return {
+      sea: containerCents(item.directSea ?? 0, `${label}的直计国际运费`, item.mode === 'usd' ? Number.isFinite : nonnegative),
+      local: containerCents(item.directLocal ?? 0, `${label}的直计国内费用`),
+    };
+  });
+
+  if (basis === 'auto' || basis === 'volume') {
+    if (items.every(item => positive(item.volume))) basis = 'volume';
+    else if (items.every(item => positive(item.gross))) basis = 'gross';
+    else basis = 'net';
+  }
+  const weightFor = { net: item => item.values.qty, gross: item => item.gross, volume: item => item.volume, manual: item => item.share };
+  const weights = items.map(weightFor[basis]);
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  if (basis === 'manual') {
+    if (!weights.every(validRebate) || Math.abs(totalWeight - 100) > 1e-9) throw new Error('每条产品均须填写手工分摊比例，合计须为 100%。');
+  } else {
+    const label = { net: '净重（kg）', gross: '毛重（kg）', volume: '体积（CBM）' }[basis];
+    if (!weights.every(positive)) throw new Error(`按${label}分摊时，每条产品均须填写有效的${label}。`);
+    if (!Number.isFinite(totalWeight)) throw new Error(`分摊所用${label}合计超出可核算范围。`);
+  }
+
+  const seaByItem = allocateCents(sea, weights, totalWeight);
+  // Allocate the increase separately so a higher shipment quote never lowers an item's fee.
+  const seaIncreaseByItem = allocateCents(seaMax - sea, weights, totalWeight);
+  const localByItem = allocateCents(local, weights, totalWeight);
+  const common = Object.fromEntries(containerCommonFields.map(key => [key, container[key] ?? '']));
+  if (!Object.values(common).every(value => typeof value === 'string')) throw new Error('柜级客户、港口、柜型和交货信息须为文本。');
+  const calculated = items.map((item, index) => {
+    const low = seaByItem[index];
+    const high = low + seaIncreaseByItem[index];
+    const local = localByItem[index];
+    const direct = directFees[index];
+    const fees = [low + direct.sea, high + direct.sea, local + direct.local];
+    if (!fees.every(Number.isSafeInteger)) throw new Error(`第 ${index + 1} 条产品的费用合计超出可核算范围。`);
+    const allocation = {
+      share: basis === 'manual' ? item.share : weights[index] / totalWeight * 100,
+      sea: low / 100, seaMax: high / 100, local: local / 100,
+      directSea: direct.sea / 100, directLocal: direct.local / 100,
+    };
+    const values = {
+      ...item.values, ...common, transportMode: '海运整柜',
+      sea: fees[0] / 100, seaMax: fees[1] / 100, local: fees[2] / 100,
+    };
+    const valid = validateCalculation(values, item.mode);
+    const result = valid ? calculate(values, item.mode) : null;
+    const highFreightResult = valid ? calculate({ ...values, sea: values.seaMax }, item.mode) : null;
+    const profitFor = result => {
+      if (!result) return null;
+      if (item.mode !== 'own') return result.profit;
+      return item.actualCost == null ? null : (result.unit - item.actualCost) * values.qty;
+    };
+    return { ...item, values, result, highFreightResult, allocation, profit: profitFor(result), highProfit: profitFor(highFreightResult) };
+  });
+
+  const sum = toValue => calculated.reduce((total, item) => total + toValue(item), 0);
+  const directSea = directFees.reduce((total, fee) => total + fee.sea, 0);
+  const directLocal = directFees.reduce((total, fee) => total + fee.local, 0);
+  if (![directSea, directLocal].every(Number.isSafeInteger)) throw new Error('产品直计费用合计超出可核算范围。');
+  const qty = sum(({ values }) => values.qty ?? 0);
+  const revenue = sum(({ values }) => positive(values.qty) && nonnegative(values.sell) ? values.qty * values.sell : 0);
+  const complete = calculated.every(item => Number.isFinite(item.profit) && Number.isFinite(item.highProfit));
+  const profit = complete ? sum(item => item.profit) : null;
+  const highProfit = complete ? sum(item => item.highProfit) : null;
+  if (![qty, revenue, profit ?? 0, highProfit ?? 0].every(Number.isFinite)) throw new Error('同柜核算合计超出可核算范围。');
+  const totals = {
+    sea: sea / 100, seaMax: seaMax / 100, local: local / 100, directSea: directSea / 100, directLocal: directLocal / 100,
+    qty, revenue, profit, highProfit,
+    margin: complete && revenue > 0 ? profit / revenue : null,
+    highMargin: complete && revenue > 0 ? highProfit / revenue : null,
+  };
+  return { basis, items: calculated, totals };
+}
+
+/** History and quotation exports require every product to have a complete calculation. */
+function validateContainerPlan(container) {
+  const calculation = calculateContainer(container);
+  if (container.etd != null && container.etd !== '' && !englishText(container.etd)) throw new Error('ETD 只能输入英文字符、数字和标点。');
+  calculation.items.forEach((item, index) => {
+    const label = `第 ${index + 1} 条产品`;
+    if (!text(item.values.product)) throw new Error(`${label}须填写产品名称。`);
+    if (![item.result, item.highFreightResult].every(result => result && Object.values(result).every(Number.isFinite))) {
+      throw new Error(`${label}的数量、费用、汇率或费率未填写完整或无效。`);
+    }
+  });
+  return calculation;
+}
+
 function validDate(s) {
   if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
@@ -311,6 +446,17 @@ function validateDatabase(data) {
     data.products.forEach((r, i) => {
       try { validateRecord('products', r); }
       catch (e) { throw new Error(`产品目录第 ${i + 1} 条：${e.message}`); }
+    });
+  }
+  if (data.containers !== undefined) {
+    if (!Array.isArray(data.containers)) throw new Error('同柜核算记录须为数组。');
+    Array.from(data.containers).forEach((record, index) => {
+      try {
+        if (!object(record) || !text(record.date) || !Number.isFinite(Date.parse(record.date))) throw new Error('缺少有效保存时间。');
+        validateContainerPlan(record.container);
+      } catch (error) {
+        throw new Error(`同柜核算第 ${index + 1} 条：${error.message}`);
+      }
     });
   }
   return data;
@@ -422,4 +568,4 @@ function parseQuotes(raw) {
       validity:normalizeFactoryDate(explicit.validity) || String(explicit.validity ?? '').trim()};
   });
 }
-export {normalizeCas,normalizeFactoryDate,localDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
+export {normalizeCas,normalizeFactoryDate,localDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,calculateContainer,validateContainerPlan,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
