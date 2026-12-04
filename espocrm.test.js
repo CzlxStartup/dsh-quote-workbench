@@ -153,7 +153,9 @@ test('binds personal authorization to the requested CRM connection and refreshes
     assert.equal(await storage.finishAuthorization({ state: authorization.state, code: 'approved-code' }), null);
     const callback = new URL(authorizeUrl.searchParams.get('redirect_uri'));
     callback.search = new URLSearchParams({ state: authorization.state, code: 'approved-code' });
-    assert.equal(storage.receiveAuthorization(callback).status, 200);
+    const webPage = storage.receiveAuthorization(callback);
+    assert.equal(webPage.status, 200);
+    assert.doesNotMatch(await webPage.text(), /dsh:\/\/open/);
     assert.equal(storage.receiveAuthorization(callback).status, 400);
     const verified = await storage.finishAuthorization({ state: authorization.state });
     assert.equal(verified.userName, 'Sales User');
@@ -179,7 +181,8 @@ test('binds personal authorization to the requested CRM connection and refreshes
 });
 
 test('desktop authorization accepts the matching callback through its temporary loopback server', async t => {
-    const storage = new EspoStorage({}, {});
+    const launches = [];
+    const storage = new EspoStorage({}, {}, fetch, () => launches.push('desktop'));
     t.after(() => storage.cancelAuthorization());
     const { url, state } = await storage.beginAuthorization({
         url: 'http://crm.local', clientId: 'client-a', desktop: true,
@@ -195,7 +198,39 @@ test('desktop authorization accepts the matching callback through its temporary 
     assert.equal(await storage.finishAuthorization({ state }), null);
     const result = await fetch(callback);
     assert.equal(result.status, 200);
-    assert.match(await result.text(), /请返回报价工作台查看授权结果/);
+    assert.match(await result.text(), /href="dsh:\/\/open"/);
+    assert.deepEqual(launches, []);
     await assert.rejects(storage.finishAuthorization({ state }), /授权未完成/);
+    await assert.rejects(fetch(callback), /fetch failed/);
+});
+
+test('a valid desktop callback requests activation once and provides a link without OAuth parameters', async t => {
+    const launches = [];
+    const { status } = fixture();
+    const storage = new EspoStorage({}, {}, async (url, init) => {
+        if (url.endsWith('/oauth/token')) {
+            assert.equal(init.body.get('code'), 'granted-code');
+            return Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600 });
+        }
+        return Response.json({ value: { ...status, userName: 'Sales User' } });
+    }, () => launches.push('desktop'));
+    t.after(() => storage.cancelAuthorization());
+    const { url, state } = await storage.beginAuthorization({
+        url: 'http://crm.local', clientId: 'client-a', desktop: true,
+    }, 'dsh-app://app');
+    const callback = new URL(new URL(url).searchParams.get('redirect_uri'));
+    callback.search = new URLSearchParams({ state: 'wrong', code: 'granted-code' });
+    assert.equal((await fetch(callback)).status, 400);
+    assert.deepEqual(launches, []);
+    callback.searchParams.set('state', state);
+    const page = await fetch(callback);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /href="dsh:\/\/open">打开 DeepSeek Harness/);
+    assert.equal(html.includes(state), false);
+    assert.equal(html.includes('granted-code'), false);
+    assert.doesNotMatch(html, /window\.close/);
+    assert.deepEqual(launches, ['desktop']);
+    assert.equal((await storage.finishAuthorization({ state })).userName, 'Sales User');
     await assert.rejects(fetch(callback), /fetch failed/);
 });

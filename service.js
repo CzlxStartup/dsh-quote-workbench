@@ -395,7 +395,7 @@ export class QuoteWorkbench {
       for (const key of ['factories', 'freights', 'history', 'products']) db[key] = (input.data[key] ?? []).map(row => ({ ...row, id: randomUUID() }));
       db.containers = (input.data.containers ?? []).map(row => {
         const next = structuredClone(row);
-        return { ...next, id: randomUUID(), result: validateContainerPlan(next.container) };
+        return { ...next, id: randomUUID(), result: validateContainerPlan(next.container, true) };
       });
     } else {
       if (!['factories', 'freights', 'history', 'products'].includes(input.kind)) throw Error('请选择有效记录类型');

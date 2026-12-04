@@ -318,6 +318,9 @@ test('record and backup validators throw Chinese errors and preserve legacy hist
   const before=JSON.stringify(db); assert.equal(d.validateDatabase(db),db); assert.equal(JSON.stringify(db),before);
   const restored = { ...history, date: null, sourceTimePrecision: 'unknown' };
   assert.equal(d.validateRecord('history', restored), restored);
+  const unnamed = { ...restored, values: { ...restored.values, product: '', etd: '下周\n发货' } };
+  assert.doesNotThrow(() => d.validateDatabase({ ...db, history: [unnamed] }));
+  assert.throws(() => d.validateRecord('history', unnamed), /产品/);
   assert.throws(() => d.validateRecord('history', { ...history, date: null }), /保存时间/);
   const usdValues={...input('usd')}; delete usdValues.seaMax;
   const usdHistory={mode:'usd',values:usdValues,result:d.calculate(usdValues,'usd'),date:'2026-11-11T00:00:00Z'};

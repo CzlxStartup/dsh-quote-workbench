@@ -98,7 +98,7 @@ const addDays = (value, days) => {
   const [year, month, day] = value.split('-').map(Number);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 };
-async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest, oauth } = {}) {
+async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest, oauth, importReport } = {}) {
   const driver = renderer(), requests = [], downloads = [], sessionValues = storedSession || new Map();
   const memory = { revision: 7, factories: [], products: [], history: [], freights: [], containers: [], ...copy(seed) };
   class FakeBlob {
@@ -125,7 +125,9 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
       assert.equal(options.method, 'POST');
       const input = JSON.parse(options.body); requests.push(input);
       let value;
-      if (input.action === 'crmState') value = { enabled: false, scope: 'local' };
+      if (input.action === 'crmState') value = importReport ? { enabled: true, scope: 'test-crm', canManageBackups: true } : { enabled: false, scope: 'local' };
+      else if (input.action === 'localBackup' && importReport) value = memory;
+      else if (input.action === 'importPreflight' && importReport) value = importReport;
       else if (input.action === 'crmTest' && crmTest) value = crmTest;
       else if (input.action === 'crmOAuthStart' && oauth) value = { url: oauth.url, state: 'oauth-state' };
       else if (input.action === 'crmOAuthFinish' && oauth) value = oauth.result || null;
@@ -202,6 +204,40 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
   };
   return api;
 }
+
+test('backup preview leaves workbench tabs available and keeps the pending report until closed', async t => {
+    const report = {
+        batchId: 'large-backup', revision: 7, ready: false,
+        counts: { history: { read: 150, ready: 0, repair: 150, conflicts: 0 } },
+        replacing: { history: 0 }, warnings: [],
+        errors: Array.from({ length: 150 }, (_, index) => ({ kind: 'history', row: index + 1, message: '无效记录' })),
+    };
+    const app = await mount(t, { factories: [factory('before-preview')] }, [], null, { importReport: report });
+    const preview = () => all(app.tree, node => node.type === 'section' && node.props['aria-label'] === '备份预检');
+    const factoryRecord = () => all(app.tree, node => node.type === 'h3' && text(node).startsWith('Quote before-preview'));
+    await app.click('工厂报价');
+    assert.equal(factoryRecord().length, 1);
+    await app.click('迁移本机记录');
+    const panel = one(preview(), 'backup preview panel');
+    const details = one(all(panel, node => node.props['aria-label'] === '预检明细'), 'scrollable report');
+    assert.equal(factoryRecord().length, 0);
+    assert.equal(details.props.tabIndex, 0);
+    assert.match(text(details), /history #150/);
+    assert.equal(all(details, node => node.type === 'button').length, 0);
+    assert.equal(app.button('确认全量替换', panel).props.disabled, true);
+    assert.equal(app.button('备份预检').props['aria-current'], 'page');
+
+    await app.click('工厂报价');
+    assert.equal(preview().length, 0);
+    assert.equal(factoryRecord().length, 1);
+    await app.click('备份预检');
+    assert.equal(preview().length, 1);
+    assert.equal(app.requests.filter(request => request.action === 'importPreflight').length, 1);
+    await app.click('关闭预检');
+    assert.equal(preview().length, 0);
+    assert.equal(all(app.tree, node => node.type === 'button' && text(node) === '备份预检').length, 0);
+    assert.equal(factoryRecord().length, 1);
+});
 
 test('CRM connection test shows business labels for the six API entities', async t => {
   const mapping = {

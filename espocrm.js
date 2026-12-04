@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
@@ -9,13 +10,33 @@ const authorizationLifetime = 10 * 60_000;
 const oauthScopes = ['QwProduct', 'QwFactoryQuote', 'QwFreightQuote', 'QwCalculation', 'QwContainerPlan', 'QwContainerItem'];
 export const oauthCallbackPath = '/api/quote-workbench/oauth/callback';
 const desktopOAuthCallback = 'http://127.0.0.1' + oauthCallbackPath;
+const harnessOpenUrl = 'dsh://open';
 
-function callbackPage(accepted) {
+function activateHarness() {
+    const launchers = {
+        darwin: ['/usr/bin/open', harnessOpenUrl],
+        win32: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+            `Start-Process -FilePath '${harnessOpenUrl}' -ErrorAction Stop`],
+        linux: ['gio', 'open', harnessOpenUrl],
+    };
+    const launcher = launchers[process.platform];
+    if (!launcher) return;
+
+    const [file, ...args] = launcher;
+    const env = { ...process.env };
+    // 桌面 Host 以 Node 模式运行；通过系统协议启动的桌面客户端需要正常的 Electron 环境。
+    delete env.ELECTRON_RUN_AS_NODE;
+    try { execFile(file, args, { env, timeout: 5000, windowsHide: true }, () => {}); }
+    catch { /* 系统无法唤起客户端时，回调页仍可手动打开。 */ }
+}
+
+function callbackPage(accepted, desktop) {
     const nonce = randomUUID();
     const message = accepted ? '请返回报价工作台查看授权结果。' : '授权请求已失效，请回到报价工作台重新发起授权。';
+    const returnLink = accepted && desktop ? `<p><a href="${harnessOpenUrl}">打开 DeepSeek Harness</a></p>` : '';
     return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<title>EspoCRM 授权</title><p>${message}</p>
-<script nonce="${nonce}">history.replaceState(null, '', location.pathname);${accepted ? 'window.close();' : ''}</script></html>`, {
+<title>EspoCRM 授权</title><p>${message}</p>${returnLink}
+<script nonce="${nonce}">history.replaceState(null, '', location.pathname);${accepted && !desktop ? 'window.close();' : ''}</script></html>`, {
         status: accepted ? 200 : 400,
         headers: {
             'content-type': 'text/html; charset=utf-8',
@@ -71,10 +92,11 @@ export class CrmError extends Error {
 }
 
 export class EspoStorage {
-    constructor(ctx, config, request = fetch) {
+    constructor(ctx, config, request = fetch, openDesktop = activateHarness) {
         this.ctx = ctx;
         this.config = config;
         this.request = request;
+        this.openDesktop = openDesktop;
         this.cached = null;
         this.connection = null;
         this.failure = null;
@@ -201,8 +223,12 @@ export class EspoStorage {
                 return;
             }
             const page = this.receiveAuthorization(url, pending);
+            const { code, error } = pending.callback ?? {};
+            const shouldOpenDesktop = page.ok && !error && code && code.length <= 8192;
             response.writeHead(page.status, { ...Object.fromEntries(page.headers), connection: 'close' });
-            response.end(await page.text());
+            response.end(await page.text(), () => {
+                if (shouldOpenDesktop) this.openDesktop();
+            });
         });
         pending.server = server;
         try {
@@ -238,7 +264,7 @@ export class EspoStorage {
             pending.callback = { code: url.searchParams.get('code'), error: url.searchParams.get('error') };
             pending.server?.close();
         }
-        return callbackPage(accepted);
+        return callbackPage(accepted, Boolean(desktopAttempt));
     }
 
     async finishAuthorization(input, signal) {

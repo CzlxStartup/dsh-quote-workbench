@@ -48,6 +48,14 @@
 .qw-body.qw-single{display:block;overflow:auto;padding-right:4px}
 .qw-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
 .qw-card{display:flex;flex-direction:column;min-height:0;padding:12px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:11px;background:var(--dsw-alias-bg-layer-1)}
+.qw-content-preflight{overflow:auto}
+.qw-import-report{flex:1 0 11rem;min-width:0;gap:8px}
+.qw-import-heading{flex:none}
+.qw-import-details{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding:4px}
+.qw-import-details:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;border-radius:4px}
+.qw-import-details ul{margin:0 0 8px;padding-inline-start:20px}
+.qw-import-details p + p{margin-top:4px}
+.qw-import-actions{flex:none;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}
 .qw-form{overflow:auto;padding-right:12px}
 .qw-list,.qw-results{overflow:hidden}
 .qw-card-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;min-height:22px}

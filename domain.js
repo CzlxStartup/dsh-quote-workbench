@@ -205,6 +205,7 @@ const hasChinese = value => typeof value === 'string' && chinesePattern.test(val
 /** ETD is free text restricted to printable ASCII (English letters, digits, spaces and punctuation). */
 const englishText = value => !/[^\x20-\x7E]/.test(String(value ?? ''));
 const text = s => typeof s === 'string' && s.trim().length > 0;
+const validProductName = (value, legacy) => legacy ? (value == null || typeof value === 'string') : text(value);
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const modes = ['rmb', 'usd', 'own'];
 
@@ -364,12 +365,12 @@ function calculateContainer(container) {
 }
 
 /** History and quotation exports require every product to have a complete calculation. */
-function validateContainerPlan(container) {
+function validateContainerPlan(container, legacy = false) {
   const calculation = calculateContainer(container);
-  if (container.etd != null && container.etd !== '' && !englishText(container.etd)) throw new Error('ETD 只能输入英文字符、数字和标点。');
+  if (!legacy && container.etd != null && container.etd !== '' && !englishText(container.etd)) throw new Error('ETD 只能输入英文字符、数字和标点。');
   calculation.items.forEach((item, index) => {
     const label = `第 ${index + 1} 条产品`;
-    if (!text(item.values.product)) throw new Error(`${label}须填写产品名称。`);
+    if (!validProductName(item.values.product, legacy)) throw new Error(`${label}须填写产品名称。`);
     if (![item.result, item.highFreightResult].every(result => result && Object.values(result).every(Number.isFinite))) {
       throw new Error(`${label}的数量、费用、汇率或费率未填写完整或无效。`);
     }
@@ -387,7 +388,7 @@ function validSavedDate(record) {
         (text(record.date) && Number.isFinite(Date.parse(record.date)));
 }
 /** Return the same record or throw an Error with a Chinese explanation. */
-function validateRecord(kind, r) {
+function validateRecord(kind, r, legacy = false) {
   if (!object(r)) throw new Error('记录必须是有效对象。');
   if (kind === 'products') {
     if (!text(r.name) || typeof r.cas !== 'string' || !/^\d{2,7}-\d{2}-\d$/.test(normalizeCas(r.cas))) throw new Error('请填写产品名称和 CAS 号，格式如 67-68-5。');
@@ -424,7 +425,9 @@ function validateRecord(kind, r) {
     if (!validDate(r.valid)) throw new Error('货代报价须填写有效日期（年-月-日）。');
     if (!nonnegative(r.sea) || !nonnegative(r.local)) throw new Error('运费和国内费用须为非负数，无费用填 0。');
   } else if (kind === 'history') {
-    if (!modes.includes(r.mode) || !object(r.values) || !text(r.values.product)) throw new Error('核算记录须包含有效模式、产品和核算数据。');
+    if (!modes.includes(r.mode) || !object(r.values) || !validProductName(r.values.product, legacy)) {
+      throw new Error('核算记录须包含有效模式、产品和核算数据。');
+    }
     // Original exports may predate rebate and seaMax. Never mutate their data.
     const v = {...r.values};
     if (r.mode === 'rmb') v.rebate ??= v.tax;
@@ -435,7 +438,7 @@ function validateRecord(kind, r) {
       v.rebate ??= 0;
     } else v.seaMax ??= v.sea;
     if (!validateCalculation(v,r.mode)) throw new Error('核算记录中的数量、费用、汇率或退税率无效。');
-    if (v.etd != null && v.etd !== '' && !englishText(v.etd)) throw new Error('ETD 只能输入英文字符、数字和标点。');
+    if (v.etd != null && (typeof v.etd !== 'string' || (!legacy && v.etd !== '' && !englishText(v.etd)))) throw new Error('ETD 只能输入英文字符、数字和标点。');
     const keys = r.mode === 'own' ? ['unit','rmb','insurance','credit','interest'] : ['base','landed','profit','margin','rmb','insurance','credit','interest'];
     const resultOK = result => object(result) && keys.every(k => Number.isFinite(result[k]));
     if (!resultOK(r.result)) throw new Error('核算记录缺少有效计算结果。');
@@ -449,7 +452,7 @@ function validateDatabase(data) {
   for (const kind of ['factories','freights','history']) {
     if (!Array.isArray(data[kind])) throw new Error('备份须包含工厂报价、货代报价和核算记录数组。');
     data[kind].forEach((r,i) => {
-      try { validateRecord(kind,r); }
+      try { validateRecord(kind, r, true); }
       catch (e) { throw new Error(`${({factories:'工厂报价',freights:'货代报价',history:'核算记录'})[kind]}第 ${i+1} 条：${e.message}`); }
     });
   }
@@ -465,7 +468,7 @@ function validateDatabase(data) {
     Array.from(data.containers).forEach((record, index) => {
       try {
         if (!object(record) || !validSavedDate(record)) throw new Error('缺少有效保存时间。');
-        validateContainerPlan(record.container);
+        validateContainerPlan(record.container, true);
       } catch (error) {
         throw new Error(`同柜核算第 ${index + 1} 条：${error.message}`);
       }

@@ -386,6 +386,7 @@ function createUI(React, ctx, t, css) {
     const [connection, setWorkConnection] = useState(connectionHint);
     useEffect(() => setWorkConnection(connectionHint), [connectionHint]);
     const [importReport, setImportReport] = useState(null);
+    const [showImportReport, setShowImportReport] = useState(false);
     const [unknownOperation, setUnknownOperation] = useState(restored.pendingWrite?.request.operationId ?? null);
     const [conflict, setConflict] = useState(null), [conflictChoices, setConflictChoices] = useState({});
     const [freightEditing, setFreightEditing] = useState(restored.freightEditing ?? null);
@@ -884,6 +885,7 @@ function createUI(React, ctx, t, css) {
     async function prepareImport(data) {
       if (connection.enabled) {
         setImportReport(await api({ action: 'importPreflight', data }));
+        setShowImportReport(true);
       } else {
         validateDatabase(data);
         if (window.confirm(t('导入将替换全部记录，请确认已备份。'))) await mutate({ action: 'import', data });
@@ -901,20 +903,27 @@ function createUI(React, ctx, t, css) {
         if (!window.confirm(t('发布后将替换 CRM 中的全部工作台记录，请核对记录数量和替换范围。'))) return;
         const next = await submit({ action: 'import', batchId: report.batchId, confirm: true }, { revision: report.revision });
         receive(next);
-        setImportReport(null);
+        closeImportReport();
         setMessage(t('备份已发布到 EspoCRM。'));
       });
     }
+    function closeImportReport() {
+      setShowImportReport(false);
+      setImportReport(null);
+    }
     function importDetails(report) {
-      return h('section', { className: 'qw-card', 'aria-label': t('备份预检') },
-        h('h3', null, t('备份预检')),
-        note(`批次 ${report.batchId} · 工作台版本 ${report.revision}`),
-        h('ul', null, Object.entries(report.counts).map(([kind, stats]) => h('li', { key: kind },
-          `${kind}：读取 ${stats.read}，可导入 ${stats.ready}，待修复 ${stats.repair}，冲突 ${stats.conflicts}，将替换 ${report.replacing[kind]} 条`))),
-        report.errors.map((row, index) => h('p', { key: 'error-' + index, className: 'qw-error' }, `${row.kind} #${row.row} · ${row.message}`)),
-        report.warnings.map((row, index) => h('p', { key: 'warn-' + index, className: 'qw-note' }, `${row.kind} ${row.id} · ${row.field || row.reference || ''} · ${row.message}`)),
-        button('确认全量替换', () => changeBatch(report), { disabled: busy || !report.ready || db?.revision !== report.revision }),
-        button('关闭预检', () => setImportReport(null)));
+      return h('section', { key: report.batchId, className: 'qw-card qw-import-report', 'aria-label': t('备份预检') },
+        h('header', { className: 'qw-import-heading' },
+          h('h2', null, t('备份预检')),
+          note(`批次 ${report.batchId} · 工作台版本 ${report.revision}`)),
+        h('div', { className: 'qw-import-details', role: 'region', 'aria-label': t('预检明细'), tabIndex: 0 },
+          h('ul', null, Object.entries(report.counts).map(([kind, stats]) => h('li', { key: kind },
+            `${kind}：读取 ${stats.read}，可导入 ${stats.ready}，待修复 ${stats.repair}，冲突 ${stats.conflicts}，将替换 ${report.replacing[kind]} 条`))),
+          report.errors.map((row, index) => h('p', { key: 'error-' + index, className: 'qw-error' }, `${row.kind} #${row.row} · ${row.message}`)),
+          report.warnings.map((row, index) => h('p', { key: 'warn-' + index, className: 'qw-note' }, `${row.kind} ${row.id} · ${row.field || row.reference || ''} · ${row.message}`))),
+        h('footer', { className: 'qw-import-actions' },
+          button('关闭预检', closeImportReport),
+          button('确认全量替换', () => changeBatch(report), { className: 'qw-primary', disabled: busy || !report.ready || db?.revision !== report.revision })));
     }
     function factoryRow(row) {
       return h('article', { key: row.id, className: 'qw-item' },
@@ -958,16 +967,17 @@ function createUI(React, ctx, t, css) {
       const b = row.highFreightResult || (Number.isFinite(values.seaMax) && values.seaMax > values.sea ? calculate({ ...values, sea: values.seaMax }, row.mode) : a) || a;
       const historyFactory = factoryForHistory(row);
       const factoryName = historyFactory?.factory || (row.mode === 'own' ? 'Own factory' : '未匹配工厂');
+      const product = String(row.values.product ?? '').trim() ? row.values.product : t('未记录产品');
       return h('article', { key: row.id, className: 'qw-item' },
         h('div', { className: 'qw-item-main' },
-          h('h3', null, row.values.product, h('span', { className: 'qw-price' }, `${fmt(row.values.qty)} kg · USD ${fmt(row.values.sell)}/kg`)),
+          h('h3', null, product, h('span', { className: 'qw-price' }, `${fmt(row.values.qty)} kg · USD ${fmt(row.values.sell)}/kg`)),
           h('p', { className: 'qw-item-meta' }, `${timestamp(row.date)} · 客户 ${row.values.customer || '未记录'} · CAS ${row.values.cas || '未记录'} · ${row.values.transportMode || '—'} · 对客条款 ${row.values.customerTerm || '待确认'}`),
           h('p', { className: 'qw-item-meta' }, `工厂 ${factoryName} · ${row.values.place || '地点未记录'}`),
           row.mode === 'own'
             ? h('p', { className: 'qw-item-meta' }, `${t('人民币含税倒推价 RMB/kg')}: ${range(a.rmb,b.rmb)}`)
             : h('p', { className: 'qw-item-meta' }, `${t('C&F 成本 USD/kg')}: ${range(a.landed,b.landed)} · ${t('预计利润 USD')}: ${range(a.profit,b.profit)} · ${t('采购成本利润率')}: ${range(a.margin,b.margin,n => `${fmt(n*100)}%`)}`)),
         h('div', { className: 'qw-item-actions' },
-          h('label', { className: 'qw-check qw-history-check', title: t('选择这条核算记录') }, h('input', { type: 'checkbox', checked: selectedHistory.includes(row.id), 'aria-label': `${t('选择')} ${row.values.product}`, onChange: e => setSelectedHistory(old => e.target.checked ? [...old, row.id] : old.filter(id => id !== row.id)) }), t('选择')),
+          h('label', { className: 'qw-check qw-history-check', title: t('选择这条核算记录') }, h('input', { type: 'checkbox', checked: selectedHistory.includes(row.id), 'aria-label': `${t('选择')} ${product}`, onChange: e => setSelectedHistory(old => e.target.checked ? [...old, row.id] : old.filter(id => id !== row.id)) }), t('选择')),
           button('编辑', () => openHistory(row, values, true)),
           button('复制', () => openHistory(row, values, false)),
           button('删除', () => remove('history', row))));
@@ -1508,15 +1518,17 @@ function createUI(React, ctx, t, css) {
             historySource && button('覆盖原记录', () => run(() => saveHistory(true)), { disabled: busy || !ready || !v.product?.trim() }),
             note('沿用原工作台的保险、资金利息及倒推公式；导出的工作簿包含英文 Quotation 和内部 Costing 两个可编辑工作表。'))));
     }
+    const importReportActive = showImportReport && Boolean(importReport);
     let body;
-    if (tab === 'container') body = pageContainer();
+    if (importReportActive) body = importDetails(importReport);
+    else if (tab === 'container') body = pageContainer();
     else if (!db) body = h('div', { className: 'qw-body qw-single' }, card('报价工作台', note('正在加载报价记录…')));
     else if (tab === 'factory') body = pageFactory();
     else if (tab === 'freight') body = pageFreight();
     else if (tab === 'history') body = pageHistory();
     else if (tab === 'products') body = pageProducts();
     else body = pageCalc();
-    return h('div', { className: 'qw-root', ref: rootRef, style: { zoom: String(zoom) } }, h('style', null, css), h('div', { className: 'qw-content' },
+    return h('div', { className: 'qw-root', ref: rootRef, style: { zoom: String(zoom) } }, h('style', null, css), h('div', { className: importReportActive ? 'qw-content qw-content-preflight' : 'qw-content' },
       h('header', { className: 'qw-header' },
         h('div', { className: 'qw-brand' }, h('h1', null, t('报价工作台')), h('span', { className: 'qw-sub' }, t('采购 · 物流 · 利润'))),
         h('div', { className: 'qw-toolbar' },
@@ -1529,14 +1541,19 @@ function createUI(React, ctx, t, css) {
           button('导入备份', () => fileInput.current.click(), { disabled: busy || !db || (connection.enabled && !connection.canManageBackups) }),
           connection.canManageBackups && button('迁移本机记录', () => run(async () => prepareImport(await api({ action: 'localBackup' }))), { disabled: busy || !db }),
           h('input', { ref: fileInput, hidden: true, type: 'file', accept: '.json,application/json', onChange: importBackup }))),
-      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
+      h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') },
+        ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => {
+          setShowImportReport(false);
+          setTab(key);
+          setMessage('');
+        }, { key, 'aria-current': !importReportActive && tab === key ? 'page' : undefined })),
+        importReport && button('备份预检', () => setShowImportReport(true), { 'aria-current': importReportActive ? 'page' : undefined })),
       connection.enabled && h('p', { className: 'qw-foot-note', role: 'status' },
         connection.stale ? `EspoCRM 读取失败，显示最近缓存（${timestamp(connection.lastSuccess)}）。${connection.error || ''}`
           : connection.scope ? `EspoCRM${connection.frozen ? ' · 已冻结写入' : ''}${connection.lastSuccess ? ' · 刷新于 ' + timestamp(connection.lastSuccess) : ''}`
           : connection.error || t('正在连接 EspoCRM…')),
       unknownOperation && h('div', { className: 'qw-alerts' },
         note(`待确认操作 ${unknownOperation}`), button('查询提交状态', () => run(checkPending))),
-      importReport && importDetails(importReport),
       conflict && h('section', { className: 'qw-card', 'aria-label': t('处理记录冲突') },
         h('h3', null, t('处理记录冲突')),
         conflict.latest ? h('div', null,
