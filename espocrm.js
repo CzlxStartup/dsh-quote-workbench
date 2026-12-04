@@ -1,8 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 const kinds = ['products', 'factories', 'freights', 'history', 'containers'];
-const adapterVersion = 1;
+const adapterVersion = 2;
+const backupVersion = 1;
 const timeout = 15_000;
+const authorizationLifetime = 10 * 60_000;
+const oauthScopes = ['QwProduct', 'QwFactoryQuote', 'QwFreightQuote', 'QwCalculation', 'QwContainerPlan', 'QwContainerItem'];
+export const oauthCallbackPath = '/api/quote-workbench/oauth/callback';
 
 function scopeKey(...parts) {
     return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -13,10 +17,10 @@ function siteUrl(value) {
     try {
         url = new URL(value);
     } catch {
-        throw Error('请填写完整的 EspoCRM HTTPS 站点地址。');
+        throw Error('请填写完整的 EspoCRM 站点地址。');
     }
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-        throw Error('EspoCRM 站点必须使用 HTTPS，地址中不能包含身份信息或查询参数。');
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+        throw Error('EspoCRM 站点地址须使用 HTTP 或 HTTPS，且不能包含身份信息、查询参数或片段。');
     }
     return url.href.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
 }
@@ -24,6 +28,19 @@ function siteUrl(value) {
 function readConfig(config, key) {
     const value = config[key];
     return typeof value?.get === 'function' ? value.get() : value;
+}
+
+function connectionConfig(input) {
+    return { enabled: true, url: siteUrl(input.url) };
+}
+
+function oauthClientId(input) {
+    return typeof input.clientId === 'string' ? input.clientId.trim() : '';
+}
+
+function configState(config) {
+    const { grantId, ...state } = config;
+    return state;
 }
 
 export class CrmError extends Error {
@@ -44,13 +61,17 @@ export class EspoStorage {
         this.connection = null;
         this.failure = null;
         this.reading = null;
+        this.pendingAuth = null;
+        this.refreshing = new Map();
     }
 
     parameters() {
         return this.saved ?? {
             enabled: Boolean(readConfig(this.config, 'crmEnabled')),
             url: readConfig(this.config, 'crmUrl') || '',
-            dataset: readConfig(this.config, 'crmDataset') || 'default',
+            authMode: readConfig(this.config, 'crmAuthMode') || 'apiKey',
+            clientId: readConfig(this.config, 'crmOAuthClientId') || '',
+            grantId: readConfig(this.config, 'crmOAuthGrantId') || '',
         };
     }
 
@@ -58,17 +79,29 @@ export class EspoStorage {
         return this.parameters().enabled;
     }
 
-    async credential({ url, dataset }) {
-        const record = await this.ctx.credentials.readRecord('quote-workbench/espo/' + scopeKey(url, dataset));
-        return record?.kind === 'grant' ? record.payload?.apiKey : null;
+    credentialKey(config) {
+        return 'quote-workbench/espo/' + (config.authMode === 'oauth'
+            ? 'oauth/' + config.grantId
+            : scopeKey(config.url));
+    }
+
+    async credential(config) {
+        const prefix = 'quote-workbench/espo/';
+        let record = await this.ctx.credentials.readRecord(this.credentialKey(config));
+        if (!record && config.authMode === 'apiKey') {
+            // 兼容旧版按站点和数据集保存的 API Key。
+            const legacy = config.url === readConfig(this.config, 'crmUrl') ? readConfig(this.config, 'crmDataset') : null;
+            record = await this.ctx.credentials.readRecord(prefix + scopeKey(config.url, legacy || 'default'));
+        }
+        return record?.kind === 'grant' ? record.payload : null;
     }
 
     state() {
         const config = this.parameters();
         return {
-            ...config,
+            ...configState(config),
             scope: this.connection?.scope ?? (config.enabled ? null : 'local'),
-            instance: config.enabled ? scopeKey(config.url, config.dataset) : 'local',
+            instance: config.enabled ? scopeKey(config.url) : 'local',
             lastSuccess: this.cached?.lastSuccess ?? null,
             frozen: this.connection?.frozen ?? false,
             revision: this.connection?.revision,
@@ -78,31 +111,107 @@ export class EspoStorage {
             canCost: this.connection?.canCost ?? !config.enabled,
             permissions: this.connection?.permissions,
             mapping: this.connection?.mapping,
+            userName: this.connection?.userName,
         };
     }
 
     async configure(input, signal) {
-        const url = siteUrl(input.url);
-        const dataset = typeof input.dataset === 'string' ? input.dataset.trim() : '';
-        if (!/^[a-zA-Z0-9_-]{1,48}$/.test(dataset)) throw Error('数据集须为 1–48 位字母、数字、短横线或下划线。');
-        const config = { enabled: true, url, dataset };
-        const apiKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : await this.credential(config);
+        if (input.authMode === 'oauth') return this.saveAuthorization(input, signal);
+        const config = { ...connectionConfig(input), authMode: 'apiKey', clientId: '', grantId: '' };
+        const apiKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : (await this.credential(config))?.apiKey;
         if (!apiKey) throw Error('请填写 CRM API Key。');
-        const state = await this.call(config, apiKey, { action: 'status' }, signal);
+        const credential = { apiKey };
+        const state = await this.call(config, credential, { action: 'status' }, signal);
         this.validateStatus(state);
-        if (input.action === 'crmTest') {
-            return { ...config, mapping: state.mapping, permissions: state.permissions, canManageBackups: state.canManageBackups, canCost: state.canCost };
+        if (input.action === 'crmTest') return this.verified(config, state);
+        return this.saveConnection(config, credential, state);
+    }
+
+    verified(config, state) {
+        const { mapping, permissions, canManageBackups, canCost, userId, userName } = state;
+        return { ...configState(config), mapping, permissions, canManageBackups, canCost, userId, userName };
+    }
+
+    beginAuthorization(input, origin) {
+        const clientId = oauthClientId(input);
+        if (!/^[a-zA-Z0-9_-]{1,100}$/.test(clientId)) throw Error('请填写有效的 EspoCRM OAuth 客户端 ID。');
+        const config = { ...connectionConfig(input), authMode: 'oauth', clientId, grantId: randomUUID() };
+        const callback = new URL(oauthCallbackPath, origin);
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(callback.hostname);
+        if (callback.protocol !== 'https:' && !(callback.protocol === 'http:' && loopback)) {
+            throw Error('请通过 HTTPS 或本机地址打开 DSH，以接收 EspoCRM 授权。');
         }
+        const redirectUri = callback.href;
+        const state = randomBytes(32).toString('base64url');
+        const verifier = randomBytes(32).toString('base64url');
+        const expires = Date.now() + authorizationLifetime;
+        this.pendingAuth = { config, state, verifier, redirectUri, expires };
+
+        const authorize = new URL(config.url + '/oauth/authorize');
+        authorize.search = new URLSearchParams({
+            response_type: 'code', client_id: clientId, redirect_uri: redirectUri,
+            scope: oauthScopes.join(' '), state, code_challenge_method: 'S256',
+            code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+        });
+        return { url: authorize.href, state };
+    }
+
+    async finishAuthorization(input, signal) {
+        const pending = this.pendingAuth;
+        if (!pending?.verifier || pending.expires <= Date.now() || pending.state !== input.state) {
+            throw new CrmError('授权请求已失效，请重新发起授权。', 400);
+        }
+        this.pendingAuth = null;
+        if (input.error || typeof input.code !== 'string' || !input.code || input.code.length > 8192) {
+            throw new CrmError('EspoCRM 授权未完成，请重新发起授权。', 400);
+        }
+        const credential = await this.token(pending.config, {
+            grant_type: 'authorization_code', code: input.code,
+            redirect_uri: pending.redirectUri, code_verifier: pending.verifier,
+        }, signal);
+        const state = await this.call(pending.config, credential, { action: 'status' }, signal);
+        this.validateStatus(state);
+        this.pendingAuth = { config: pending.config, state: pending.state, expires: pending.expires, credential, userId: state.userId };
+        return this.verified(pending.config, state);
+    }
+
+    async saveAuthorization(input, signal) {
+        const pending = this.pendingAuth;
+        const selected = connectionConfig(input);
+        if (input.action !== 'crmSave' || !pending?.credential || pending.state !== input.oauthState ||
+            pending.expires <= Date.now() || selected.url !== pending.config.url ||
+            oauthClientId(input) !== pending.config.clientId) {
+            throw new CrmError('请先使用当前设置完成 EspoCRM 授权。', 400);
+        }
+        const state = await this.call(pending.config, pending.credential, { action: 'status' }, signal);
+        this.validateStatus(state);
+        if (state.userId !== pending.userId) throw new CrmError('EspoCRM 授权身份已改变，请重新授权。', 412);
+        const result = await this.saveConnection(pending.config, pending.credential, state);
+        this.pendingAuth = null;
+        return result;
+    }
+
+    async saveConnection(config, credential, state) {
         const editor = this.ctx.get('configEditor');
         const entry = this.ctx.fiber?.entry;
         if (!editor || !entry) throw Error('当前 DSH Host 未提供配置编辑服务。');
-        await this.ctx.credentials.modifyRecord('quote-workbench/espo/' + scopeKey(url, dataset), () => ({ kind: 'grant', payload: { apiKey } }));
-        await editor.edit(entry, current => ({ ...current, crmEnabled: true, crmUrl: url, crmDataset: dataset }));
+        const previous = this.parameters();
+        await this.ctx.credentials.modifyRecord(this.credentialKey(config), () => ({ kind: 'grant', payload: credential }));
+        await editor.edit(entry, current => {
+            const { crmDataset, ...settings } = current;
+            return {
+                ...settings, crmEnabled: true, crmUrl: config.url,
+                crmAuthMode: config.authMode, crmOAuthClientId: config.clientId, crmOAuthGrantId: config.grantId,
+            };
+        });
         this.saved = config;
         this.cached = null;
         this.failure = null;
         this.reading = null;
         this.setConnection(config, state);
+        if (previous.authMode === 'oauth' && previous.grantId && previous.grantId !== config.grantId) {
+            await this.forgetCredential(previous);
+        }
         return this.state();
     }
 
@@ -111,10 +220,60 @@ export class EspoStorage {
         const editor = this.ctx.get('configEditor');
         const entry = this.ctx.fiber?.entry;
         if (!editor || !entry) throw Error('当前 DSH Host 未提供配置编辑服务。');
-        await editor.edit(entry, current => ({ ...current, crmEnabled: false }));
-        this.saved = { ...this.parameters(), enabled: false };
+        const config = this.parameters();
+        await editor.edit(entry, current => ({ ...current, crmEnabled: false, crmOAuthGrantId: '' }));
+        this.saved = { ...config, enabled: false, grantId: '' };
         this.cached = this.connection = this.failure = this.reading = null;
+        this.pendingAuth = null;
+        if (config.authMode === 'oauth') await this.forgetCredential(config);
         return this.state();
+    }
+
+    async forgetCredential(config) {
+        // 连接切换后等旧刷新退出，再清理原凭据。
+        try { await this.refreshing.get(config.grantId); } catch {}
+        try { await this.ctx.credentials.deleteRecord(this.credentialKey(config)); } catch {}
+    }
+
+    async token(config, grant, signal) {
+        let response;
+        try {
+            response = await this.request(config.url + '/oauth/token', {
+                method: 'POST', redirect: 'error',
+                body: new URLSearchParams({ ...grant, client_id: config.clientId }),
+                signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+            });
+        } catch {
+            if (signal?.aborted) throw signal.reason;
+            throw new CrmError('无法连接 EspoCRM 授权服务。', 0);
+        }
+        let data;
+        try { data = await response.json(); } catch {}
+        if (response.status >= 500 || response.status === 429) {
+            throw new CrmError('EspoCRM 授权服务暂不可用。', response.status);
+        }
+        if (!response.ok || typeof data?.access_token !== 'string' || !data.access_token ||
+            typeof data.refresh_token !== 'string' || !data.refresh_token ||
+            !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
+            throw new CrmError('EspoCRM 授权失败或已失效，请检查 OAuth 客户端设置并重新授权。', 401);
+        }
+        return { accessToken: data.access_token, refreshToken: data.refresh_token, expires: Date.now() + data.expires_in * 1000 };
+    }
+
+    oauthCredential(config) {
+        let task = this.refreshing.get(config.grantId);
+        if (!task) {
+            task = (async () => {
+                const credential = await this.credential(config);
+                if (!credential?.refreshToken) throw new CrmError('请重新授权 EspoCRM 账号。', 401);
+                if (credential.expires > Date.now() + 30_000) return credential;
+                const refreshed = await this.token(config, { grant_type: 'refresh_token', refresh_token: credential.refreshToken });
+                await this.ctx.credentials.modifyRecord(this.credentialKey(config), () => ({ kind: 'grant', payload: refreshed }));
+                return refreshed;
+            })().finally(() => this.refreshing.delete(config.grantId));
+            this.refreshing.set(config.grantId, task);
+        }
+        return task;
     }
 
     validateStatus(state) {
@@ -125,19 +284,22 @@ export class EspoStorage {
     }
 
     setConnection(config, status) {
-        const scope = scopeKey(config.url, config.dataset, status.userId);
+        const scope = scopeKey(config.url, status.userId);
         if (this.connection?.scope !== scope || this.connection.accessSignature !== status.accessSignature) this.cached = null;
         this.connection = { ...status, scope };
     }
 
-    async call(config, apiKey, input, signal) {
+    async call(config, credential, input, signal) {
+        const oauth = config.authMode === 'oauth';
+        const secret = oauth ? credential.accessToken : credential.apiKey;
+        const authorization = oauth ? { Authorization: 'Bearer ' + secret } : { 'X-Api-Key': secret };
         let response;
         try {
             response = await this.request(siteUrl(config.url) + '/api/v1/QuoteWorkbench/action/storage', {
                 method: 'POST',
                 redirect: 'error',
-                headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey },
-                body: JSON.stringify({ ...input, dataset: config.dataset }),
+                headers: { 'Content-Type': 'application/json', ...authorization },
+                body: JSON.stringify(input),
                 signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
             });
         } catch {
@@ -148,14 +310,14 @@ export class EspoStorage {
         try { data = await response.json(); } catch {}
         if (!response.ok) {
             const messages = {
-                401: 'EspoCRM API Key 无效或已失效。',
+                401: oauth ? 'EspoCRM 授权已失效，请重新授权账号。' : 'EspoCRM API Key 无效或已失效。',
                 403: '当前 CRM 身份无权执行此操作。',
                 404: '找不到 CRM 报价工作台扩展，请检查地址和部署版本。',
                 413: '请求体超过 CRM 上传上限。',
                 429: 'CRM 请求过于频繁，请稍后重试。',
             };
-            const details = response.status < 500 && typeof data?.error === 'string' ? data.error : null;
-            throw new CrmError(details?.split(apiKey).join('[已隐藏]') || messages[response.status] || 'EspoCRM 未能处理请求。',
+            const details = response.status !== 401 && response.status < 500 && typeof data?.error === 'string' ? data.error : null;
+            throw new CrmError(details?.split(secret).join('[已隐藏]') || messages[response.status] || 'EspoCRM 未能处理请求。',
                 response.status, data?.conflict);
         }
         if (!data || !Object.hasOwn(data, 'value')) throw new CrmError('CRM 返回了无效的扩展响应。', 412);
@@ -165,17 +327,23 @@ export class EspoStorage {
     async withConnection(fn, signal) {
         const config = this.parameters();
         if (!config.enabled) throw Error('请先连接 EspoCRM。');
+        const selection = JSON.stringify(config);
+        const isCurrent = () => selection === JSON.stringify(this.parameters());
         try {
-            const apiKey = await this.credential(config);
-            if (!apiKey) throw new CrmError('请重新配置 CRM API Key。', 401);
-            const call = (input, requestSignal = signal) => this.call(config, apiKey, input, requestSignal);
+            const credential = config.authMode === 'oauth' ? await this.oauthCredential(config) : await this.credential(config);
+            if (!credential?.apiKey && !credential?.accessToken) throw new CrmError('请重新配置 CRM API Key。', 401);
+            const call = (input, requestSignal = signal) => {
+                if (!isCurrent()) throw new CrmError('CRM 连接配置已改变，请刷新。', 412);
+                return this.call(config, credential, input, requestSignal);
+            };
             const status = await call({ action: 'status' });
             this.validateStatus(status);
-            if (scopeKey(config.url, config.dataset) !== this.state().instance) throw new CrmError('CRM 连接配置已改变，请刷新。', 412);
+            if (!isCurrent()) throw new CrmError('CRM 连接配置已改变，请刷新。', 412);
             this.setConnection(config, status);
             this.failure = null;
             return await fn(call, status);
         } catch (error) {
+            if (!isCurrent()) throw error;
             if (error?.status === 401 || error?.status === 403 || error?.status === 412) {
                 this.cached = null;
                 this.connection = null;
@@ -221,7 +389,7 @@ export class EspoStorage {
                         throw new CrmError('CRM 身份或权限已改变，请刷新。', 409);
                     }
                     if (this.cached?.data.revision > revision) return { ...this.cached.data, connection: this.state() };
-                    const data = { schemaVersion: adapterVersion, revision, ...Object.fromEntries(records) };
+                    const data = { schemaVersion: backupVersion, revision, ...Object.fromEntries(records) };
                     this.cached = { data, lastSuccess: new Date().toISOString() };
                     return { ...data, connection: this.state() };
                 });

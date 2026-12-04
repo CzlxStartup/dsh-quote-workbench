@@ -1,15 +1,38 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import schema from '@deepseek-ai/schemastery';
 import { QuoteWorkbench } from './service.js';
-import { EspoStorage } from './espocrm.js';
+import { EspoStorage, oauthCallbackPath } from './espocrm.js';
 
 export const inject = ['storageDomain', 'connection', 'tools', 'llm', 'credentials'];
 
 export const Config = schema.object({
     crmEnabled: schema.boolean().default(false).volatile(),
     crmUrl: schema.string().default('').volatile(),
-    crmDataset: schema.string().default('default').volatile(),
+    crmDataset: schema.string().default('').hidden().volatile(),
+    crmAuthMode: schema.string().default('apiKey').volatile(),
+    crmOAuthClientId: schema.string().default('').volatile(),
+    crmOAuthGrantId: schema.string().default('').volatile(),
 });
+
+function oauthCallbackPage() {
+    const nonce = randomUUID();
+    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>EspoCRM 授权</title><p>请返回报价工作台查看授权结果。</p>
+<script nonce="${nonce}">
+const params = new URLSearchParams(location.search);
+history.replaceState(null, '', location.pathname);
+const channel = new BroadcastChannel('quote-workbench-espo-oauth');
+channel.postMessage({ state: params.get('state'), code: params.get('code'), error: params.get('error') });
+channel.close();
+window.close();
+</script></html>`, { headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+    } });
+}
 
 export async function apply(ctx, config) {
   // 仅校验存储的“形状”（顶层字段与类型），不在此处对每条业务记录做严格校验。
@@ -57,6 +80,10 @@ export async function apply(ctx, config) {
   const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection, crm);
 
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: oauthCallbackPath, methods: ['GET'],
+    fetch: oauthCallbackPage,
+  }));
   // Exact route on the shared, authenticated /api channel used by the Web GUI.
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/quote-workbench', methods: ['POST'], requestBody: 'buffered',
@@ -68,14 +95,24 @@ export async function apply(ctx, config) {
         try { input = JSON.parse(text); }
         catch { return json({ error: '请求内容不是有效 JSON' }, 400); }
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]);
+        if (['crmOAuthStart', 'crmOAuthFinish', 'crmTest', 'crmSave'].includes(input?.action)) {
+          const contentType = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+          const fetchSite = request.headers.get('Sec-Fetch-Site');
+          if (contentType !== 'application/json' || (fetchSite && fetchSite !== 'same-origin')) {
+            return json({ error: '请从当前报价工作台发起连接。' }, 403);
+          }
+          const origin = request.headers.get('Origin') || new URL(request.url).origin;
+          return json({ value: await service.enqueueWrite(() => {
+            if (input.action === 'crmOAuthStart') return crm.beginAuthorization(input, origin);
+            if (input.action === 'crmOAuthFinish') return crm.finishAuthorization(input, signal);
+            return crm.configure(input, signal);
+          }) });
+        }
         if (input?.action === 'crmState') {
           if (input.probe && crm.configured()) {
             try { await crm.withConnection(async () => null, signal); } catch { /* 状态包含脱敏后的连接错误。 */ }
           }
           return json({ value: crm.state() });
-        }
-        if (['crmTest', 'crmSave'].includes(input?.action)) {
-          return json({ value: await service.enqueueWrite(() => crm.configure(input, signal)) });
         }
         if (input?.action === 'localBackup') {
           if (crm.configured()) {
@@ -122,7 +159,7 @@ export async function apply(ctx, config) {
         operationId: { type: 'string', description: 'CRM 写入的稳定幂等 ID，重试同一个动作须保留。operationStatus 也使用此 ID。' },
         batchId: { type: 'string', description: 'importPreflight 返回的批次，供 import 或 backupRollback 使用。' },
         frozen: { type: 'boolean', description: 'backupFreeze 使用，true 冻结，false 解冻。' },
-        confirm: { type: 'boolean', description: '核对替换数据集后明确确认发布或回滚。' },
+        confirm: { type: 'boolean', description: '核对全量替换范围后明确确认发布或回滚。' },
         id: { type: 'string', description: 'update/delete/containerDelete 的记录 id；containerSave 提供 id 时更新原方案。' },
         record: { type: 'object', additionalProperties: true, description: 'add/update 的记录；字段见 schema。products 传 name 和 cas，可选 hazard（货物危险性）、tax、rebate；product update 保留 id。history update 传 mode 和 values，服务端重算结果并保留原记录 id 和日期。工厂 update 保留 id 和 createdAt。货代报价传 agent、origin、destination、transportMode、valid、sea、local；整柜再传 containerType，拼箱/空运再传 quantity 和 quantityUnit；拼箱可选传 bulky（是/否），bulky 为「是」时须传 volume（CBM）。history 传 mode 和 values，结果由服务计算；customerTerm 为对客条款，旧 term 不作为对客条款。' },
         override: { type: 'boolean', description: 'products add 时，若该 CAS 已由报价或核算派生，可传 true 保存手工目录覆盖。' },

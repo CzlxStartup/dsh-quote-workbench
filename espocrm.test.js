@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { EspoStorage } from './espocrm.js';
 
-function fixture() {
+function fixture(crmUrl = 'https://crm.example') {
     const kinds = ['products', 'factories', 'freights', 'history', 'containers', 'items'];
     const status = {
-        version: 1, revision: 4, userId: 'user-a', accessSignature: 'editor', canCost: true,
+        version: 2, revision: 4, userId: 'user-a', accessSignature: 'editor', canCost: true,
         mapping: Object.fromEntries(kinds.map(kind => [kind, kind])),
         permissions: Object.fromEntries(kinds.map(kind => [kind, { read: true }])),
     };
     const calls = [];
-    const config = { crmEnabled: true, crmUrl: 'https://crm.example', crmDataset: 'sales' };
-    const ctx = { credentials: { readRecord: async () => ({ kind: 'grant', payload: { apiKey: 'test-key' } }) } };
+    const config = { crmEnabled: true, crmUrl, crmDataset: 'sales' };
+    const legacyKey = createHash('sha256').update(JSON.stringify([config.crmUrl, 'sales'])).digest('hex');
+    const ctx = { credentials: { readRecord: async key => key.endsWith(legacyKey)
+        ? { kind: 'grant', payload: { apiKey: 'test-key' } } : null } };
     const handler = { run(input) {
         if (input.action === 'status') return { value: status };
         if (input.action === 'list') return { value: { rows: [], nextOffset: null, revision: status.revision } };
@@ -22,12 +25,26 @@ function fixture() {
         assert.equal(init.headers['X-Api-Key'], 'test-key');
         assert.equal(init.redirect, 'error');
         const input = JSON.parse(init.body);
+        assert.equal(Object.hasOwn(input, 'dataset'), false);
         calls.push(input);
         const { status: httpStatus, ...response } = await handler.run(input);
         return new Response(JSON.stringify(response), { status: httpStatus ?? 200 });
     });
     return { storage, status, calls, handler };
 }
+
+test('accepts an HTTP CRM URL for an API Key connection while rejecting unsupported URL components', async () => {
+    const url = 'http://espo.local:8080/dev';
+    const { storage, calls } = fixture(url);
+    const input = { action: 'crmTest', apiKey: 'test-key' };
+    const verified = await storage.configure({ ...input, url: url + '/api/v1/' });
+    assert.equal(verified.url, url);
+
+    for (const invalid of ['ftp://espo.local', 'http://user:password@espo.local', url + '?q=1', url + '#fragment']) {
+        await assert.rejects(storage.configure({ ...input, url: invalid }), /站点地址须使用 HTTP 或 HTTPS/);
+    }
+    assert.deepEqual(calls, [{ action: 'status' }]);
+});
 
 test('reads all pages and drops cached cost data when access changes', async () => {
     const { storage, status, handler } = fixture();
@@ -41,6 +58,7 @@ test('reads all pages and drops cached cost data when access changes', async () 
     const result = await storage.snapshot();
     assert.deepEqual(result.history.map(row => row.id), ['h0', 'h1']);
     assert.equal(result.connection.stale, false);
+    assert.equal(result.schemaVersion, 1);
     assert.equal(JSON.stringify(result).includes('test-key'), false);
 
     handler.run = () => { throw Error('offline'); };
@@ -83,4 +101,74 @@ test('checks an ambiguous commit using the same operation ID before reporting su
     assert.deepEqual(response.saved, outcome);
     assert.equal(response.revision, 5);
     assert.equal(calls.filter(input => input.action === 'write').length, 1);
+});
+
+test('binds personal authorization to the requested CRM connection and refreshes rotated tokens once', async () => {
+    const { status } = fixture();
+    const crmUrl = 'http://espo.local:8080';
+    const records = new Map();
+    let config = {};
+    const ctx = {
+        fiber: { entry: {} },
+        get: () => ({ edit: async (_, update) => { config = update(config); } }),
+        credentials: {
+            readRecord: async key => records.get(key),
+            modifyRecord: async (key, update) => { records.set(key, update(records.get(key))); },
+        },
+    };
+    let accessToken = 'initial-access';
+    let refreshes = 0;
+    let challenge;
+    const storage = new EspoStorage(ctx, config, async (url, init) => {
+        assert.equal(init.redirect, 'error');
+        if (url.endsWith('/oauth/token')) {
+            assert.equal(url, crmUrl + '/oauth/token');
+            assert.equal(init.body.get('client_id'), 'client-a');
+            if (init.body.get('grant_type') === 'authorization_code') {
+                assert.equal(init.body.get('redirect_uri'), 'http://localhost:3000/api/quote-workbench/oauth/callback');
+                assert.equal(init.body.get('code'), 'approved-code');
+                assert.equal(createHash('sha256').update(init.body.get('code_verifier')).digest('base64url'), challenge);
+                return Response.json({ access_token: accessToken, refresh_token: 'initial-refresh', expires_in: 3600 });
+            }
+            assert.equal(init.body.get('refresh_token'), 'initial-refresh');
+            refreshes++;
+            accessToken = 'rotated-access';
+            return Response.json({ access_token: accessToken, refresh_token: 'rotated-refresh', expires_in: 3600 });
+        }
+        assert.equal(url, crmUrl + '/api/v1/QuoteWorkbench/action/storage');
+        assert.equal(init.headers.Authorization, 'Bearer ' + accessToken);
+        assert.equal(init.headers['X-Api-Key'], undefined);
+        assert.equal(Object.hasOwn(JSON.parse(init.body), 'dataset'), false);
+        return Response.json({ value: { ...status, userName: 'Sales User' } });
+    });
+    const input = { url: crmUrl, clientId: 'client-a', authMode: 'oauth' };
+    const authorization = storage.beginAuthorization(input, 'http://localhost:3000');
+    const authorizeUrl = new URL(authorization.url);
+    assert.equal(authorizeUrl.origin, crmUrl);
+    assert.equal(authorizeUrl.pathname, '/oauth/authorize');
+    assert.equal(authorizeUrl.searchParams.get('state'), authorization.state);
+    assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256');
+    challenge = authorizeUrl.searchParams.get('code_challenge');
+    await assert.rejects(storage.finishAuthorization({ state: 'wrong', code: 'approved-code' }), /授权请求已失效/);
+    const verified = await storage.finishAuthorization({ state: authorization.state, code: 'approved-code' });
+    assert.equal(verified.userName, 'Sales User');
+    assert.equal(storage.configured(), false);
+    assert.equal(records.size, 0);
+    await assert.rejects(storage.finishAuthorization({ state: authorization.state, code: 'approved-code' }), /授权请求已失效/);
+
+    const save = { ...input, action: 'crmSave', oauthState: authorization.state };
+    await assert.rejects(storage.configure({ ...save, url: 'https://other.example' }), /请先使用当前设置/);
+    const saved = await storage.configure(save);
+    assert.equal(saved.userName, 'Sales User');
+    assert.equal(saved.grantId, undefined);
+    assert.equal(JSON.stringify(saved).includes(accessToken), false);
+    assert.equal(config.crmAuthMode, 'oauth');
+    const [grant] = records.values();
+    grant.payload.expires = 0;
+
+    const restarted = new EspoStorage(ctx, config, storage.request);
+    await Promise.all([restarted.withConnection(() => {}), restarted.withConnection(() => {})]);
+    assert.equal(refreshes, 1);
+    assert.equal([...records.values()][0].payload.refreshToken, 'rotated-refresh');
+    assert.equal(restarted.state().userName, 'Sales User');
 });

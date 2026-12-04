@@ -109,7 +109,7 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
     URL: { createObjectURL: () => 'blob:quote-test', revokeObjectURL: () => {} },
     setTimeout: () => {},
     document: { createElement: () => ({ href: '', download: '', click() { downloads.push(this.download); } }) },
-    window: { confirm: () => true },
+    window: { confirm: () => true, location: { origin: 'http://localhost:3000' } },
     sessionStorage: {
       getItem: key => sessionValues.has(key) ? sessionValues.get(key) : null,
       setItem: (key, value) => { sessionValues.set(key, String(value)); },
@@ -202,7 +202,8 @@ test('CRM connection test shows business labels for the six API entities', async
   };
   const permissions = Object.fromEntries(Object.keys(mapping).map(kind => [kind, { read: true }]));
   const app = await mount(t, {}, [], null, { component: 'Settings', crmTest: { mapping, permissions } });
-  await app.change('HTTPS 站点', 'https://crm.example');
+  await app.change('授权方式', 'apiKey');
+  await app.change('EspoCRM 站点地址', 'http://crm.local');
   await app.click('测试连接');
   const names = all(app.tree, node => node.type === 'li').map(node => text(node).split(' · ')[0]);
   assert.deepEqual(names, ['产品目录', '工厂报价', '货代报价', '报价核算', '同柜方案', '同柜明细']);

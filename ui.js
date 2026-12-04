@@ -582,7 +582,7 @@ function createUI(React, ctx, t, css) {
     }
     async function submit(input, base) {
       if (!connection.enabled) return api({ ...input, revision: db.revision });
-      if (connection.frozen && !['import', 'backupRollback'].includes(input.action)) throw Error('该数据集已冻结业务写入。');
+      if (connection.frozen && !['import', 'backupRollback'].includes(input.action)) throw Error('报价工作台已冻结写入。');
       if (!Number.isSafeInteger(db?.revision) || connection.stale || !connection.scope) throw Error('请连接 EspoCRM 并刷新记录后再保存。');
       const data = { ...input };
       const signature = JSON.stringify(data);
@@ -898,7 +898,7 @@ function createUI(React, ctx, t, css) {
     }
     function changeBatch(report) {
       return run(async () => {
-        if (!window.confirm(t('发布后将替换当前数据集，请核对目标、记录数量和替换范围。'))) return;
+        if (!window.confirm(t('发布后将替换 CRM 中的全部工作台记录，请核对记录数量和替换范围。'))) return;
         const next = await submit({ action: 'import', batchId: report.batchId, confirm: true }, { revision: report.revision });
         receive(next);
         setImportReport(null);
@@ -907,13 +907,13 @@ function createUI(React, ctx, t, css) {
     }
     function importDetails(report) {
       return h('section', { className: 'qw-card', 'aria-label': t('备份预检') },
-        h('h3', null, `${t('备份预检')} · ${report.dataset}`),
-        note(`批次 ${report.batchId} · 数据集版本 ${report.revision}`),
+        h('h3', null, t('备份预检')),
+        note(`批次 ${report.batchId} · 工作台版本 ${report.revision}`),
         h('ul', null, Object.entries(report.counts).map(([kind, stats]) => h('li', { key: kind },
           `${kind}：读取 ${stats.read}，可导入 ${stats.ready}，待修复 ${stats.repair}，冲突 ${stats.conflicts}，将替换 ${report.replacing[kind]} 条`))),
         report.errors.map((row, index) => h('p', { key: 'error-' + index, className: 'qw-error' }, `${row.kind} #${row.row} · ${row.message}`)),
         report.warnings.map((row, index) => h('p', { key: 'warn-' + index, className: 'qw-note' }, `${row.kind} ${row.id} · ${row.field || row.reference || ''} · ${row.message}`)),
-        button('确认替换数据集', () => changeBatch(report), { disabled: busy || !report.ready || db?.revision !== report.revision }),
+        button('确认全量替换', () => changeBatch(report), { disabled: busy || !report.ready || db?.revision !== report.revision }),
         button('关闭预检', () => setImportReport(null)));
     }
     function factoryRow(row) {
@@ -1532,7 +1532,7 @@ function createUI(React, ctx, t, css) {
       h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
       connection.enabled && h('p', { className: 'qw-foot-note', role: 'status' },
         connection.stale ? `EspoCRM 读取失败，显示最近缓存（${timestamp(connection.lastSuccess)}）。${connection.error || ''}`
-          : connection.scope ? `EspoCRM · ${connection.dataset}${connection.frozen ? ' · 已冻结写入' : ''}${connection.lastSuccess ? ' · 刷新于 ' + timestamp(connection.lastSuccess) : ''}`
+          : connection.scope ? `EspoCRM${connection.frozen ? ' · 已冻结写入' : ''}${connection.lastSuccess ? ' · 刷新于 ' + timestamp(connection.lastSuccess) : ''}`
           : connection.error || t('正在连接 EspoCRM…')),
       unknownOperation && h('div', { className: 'qw-alerts' },
         note(`待确认操作 ${unknownOperation}`), button('查询提交状态', () => run(checkPending))),
@@ -1583,18 +1583,25 @@ function createUI(React, ctx, t, css) {
   }
   function CrmSettings() {
     const [state, setState] = useState(null);
-    const [url, setUrl] = useState(''), [dataset, setDataset] = useState('default'), [apiKey, setKey] = useState('');
+    const [url, setUrl] = useState(''), [apiKey, setKey] = useState('');
+    const [authMode, setAuthMode] = useState('oauth'), [clientId, setClientId] = useState('');
     const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
     const [verified, setVerified] = useState(null), [batches, setBatches] = useState(null);
     const restoreFile = useRef(null);
+    const oauthAttempt = useRef(null);
+    const callbackUrl = window.location.origin + '/api/quote-workbench/oauth/callback';
     useEffect(() => {
       const controller = new AbortController();
       api({ action: 'crmState', probe: true }, controller.signal).then(current => {
         setState(current);
         setUrl(current.url || '');
-        setDataset(current.dataset || 'default');
+        setClientId(current.clientId || '');
+        setAuthMode(current.enabled ? current.authMode || 'apiKey' : 'oauth');
       }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
       return () => controller.abort();
+    }, []);
+    useEffect(() => {
+      return () => oauthAttempt.current?.close();
     }, []);
     async function run(action) {
       setBusy(true); setMessage(''); setError('');
@@ -1604,7 +1611,10 @@ function createUI(React, ctx, t, css) {
     }
     function configure(save) {
       return run(async () => {
-        const next = await api({ action: save ? 'crmSave' : 'crmTest', url, dataset, apiKey });
+        const next = await api({
+          action: save ? 'crmSave' : 'crmTest', url, authMode,
+          ...(authMode === 'oauth' ? { clientId, oauthState: verified?.oauthState } : { apiKey }),
+        });
         setVerified(next);
         if (save) {
           setKey('');
@@ -1614,6 +1624,43 @@ function createUI(React, ctx, t, css) {
           setMessage(t('已连接，工作台业务保存将直接提交 EspoCRM。现有本机数据可从工作台迁移。'));
         } else {
           setMessage(t('连接、身份和实体字段校验通过。'));
+        }
+      });
+    }
+    function resetVerification() {
+      oauthAttempt.current?.close();
+      oauthAttempt.current = null;
+      setVerified(null);
+    }
+    function authorize() {
+      resetVerification();
+      const popup = window.open('about:blank', '_blank');
+      if (!popup) {
+        setError(t('请允许浏览器打开 EspoCRM 授权窗口。'));
+        return;
+      }
+      popup.opener = null;
+      return run(async () => {
+        try {
+          const { url: authorizeUrl, state: oauthState } = await api({ action: 'crmOAuthStart', url, clientId });
+          const channel = new BroadcastChannel('quote-workbench-espo-oauth');
+          oauthAttempt.current = channel;
+          channel.onmessage = ({ data }) => {
+            if (!data || data.state !== oauthState) return;
+            channel.close();
+            oauthAttempt.current = null;
+            void run(async () => {
+              const next = await api({ action: 'crmOAuthFinish', state: oauthState, code: data.code, error: data.error });
+              setVerified({ ...next, oauthState });
+              setMessage(t('EspoCRM 授权通过，请核对账号后保存。'));
+            });
+          };
+          popup.location.replace(authorizeUrl);
+          setMessage(t('请在新窗口登录 EspoCRM 并确认授权。'));
+        } catch (error) {
+          popup.close();
+          resetVerification();
+          throw error;
         }
       });
     }
@@ -1639,16 +1686,27 @@ function createUI(React, ctx, t, css) {
     }
     return h('section', { className: 'qw-settings-inner' },
       h('h2', null, 'EspoCRM'),
-      state?.enabled && h('p', { className: 'qw-note' }, state.error || `EspoCRM · ${state.dataset}${state.frozen ? ' · 已冻结写入' : ''}`),
-      h('label', { className: 'qw-settings-field' }, h('span', null, t('HTTPS 站点')),
-        h('input', { type: 'url', value: url, onChange: e => { setUrl(e.target.value); setVerified(null); } })),
-      h('label', { className: 'qw-settings-field' }, h('span', null, t('业务数据集')),
-        h('input', { value: dataset, onChange: e => { setDataset(e.target.value); setVerified(null); } })),
-      h('label', { className: 'qw-settings-field' }, h('span', null, 'API Key'),
-        h('input', { type: 'password', autoComplete: 'new-password', value: apiKey, onChange: e => { setKey(e.target.value); setVerified(null); }, placeholder: t('留空使用已保存的密钥') })),
+      state?.enabled && h('p', { className: 'qw-note' }, state.error || [state.userName, state.frozen && t('已冻结写入')].filter(Boolean).join(' · ')),
+      h('label', { className: 'qw-settings-field' }, h('span', null, t('EspoCRM 站点地址')),
+        h('input', { type: 'url', value: url, disabled: busy, onChange: e => { setUrl(e.target.value); resetVerification(); } })),
+      h('label', { className: 'qw-settings-field' }, h('span', null, t('授权方式')),
+        h('select', { value: authMode, disabled: busy, onChange: e => { setAuthMode(e.target.value); setKey(''); resetVerification(); } },
+          h('option', { value: 'oauth' }, t('EspoCRM 个人账号')),
+          h('option', { value: 'apiKey' }, 'API Key'))),
+      authMode === 'oauth' ?
+        h(React.Fragment, null,
+          h('label', { className: 'qw-settings-field' }, h('span', null, t('OAuth 客户端 ID')),
+            h('input', { value: clientId, disabled: busy, onChange: e => { setClientId(e.target.value); resetVerification(); } })),
+          h('label', { className: 'qw-settings-field' }, h('span', null, t('OAuth 回调地址')),
+            h('input', { value: callbackUrl, readOnly: true, onFocus: e => e.target.select() }))) :
+        h('label', { className: 'qw-settings-field' }, h('span', null, 'API Key'),
+          h('input', { type: 'password', autoComplete: 'new-password', value: apiKey, disabled: busy, onChange: e => { setKey(e.target.value); resetVerification(); }, placeholder: t('留空使用已保存的密钥') })),
       h('div', { className: 'qw-settings-actions' },
-        h('button', { type: 'button', disabled: busy || !url.trim(), onClick: () => configure(false) }, t('测试连接')),
-        h('button', { type: 'button', disabled: busy || !verified, onClick: () => configure(true) }, t('保存并启用'))),
+        authMode === 'oauth' ?
+          h('button', { type: 'button', disabled: busy || !url.trim() || !clientId.trim(), onClick: authorize }, t('前往 EspoCRM 授权')) :
+          h('button', { type: 'button', disabled: busy || !url.trim(), onClick: () => configure(false) }, t('测试连接')),
+        h('button', { type: 'button', disabled: busy || !verified || (authMode === 'oauth' && !verified.oauthState), onClick: () => configure(true) }, t('保存并启用'))),
+      verified?.userName && h('p', { className: 'qw-note' }, t('已验证账号'), ' · ', verified.userName),
       verified?.mapping && h('ul', null, Object.keys(entityLabels).filter(kind => verified.mapping[kind]).map(kind => {
         const access = verified.permissions[kind];
         return h('li', { key: kind }, `${t(entityLabels[kind])} · ${t('读取')} ${access.read ? '✓' : '—'} · ${t('新增')} ${access.create ? '✓' : '—'} · ${t('修改')} ${access.edit ? '✓' : '—'} · ${t('删除')} ${access.delete ? '✓' : '—'}`);
@@ -1658,7 +1716,7 @@ function createUI(React, ctx, t, css) {
         state.canManageBackups && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => setBatches(await api({ action: 'backupBatches' }))) }, t('查看导入与回滚批次')),
         state.canManageBackups && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => {
           const frozen = !state.frozen;
-          if (!window.confirm(t(frozen ? '暂停此数据集的业务写入？' : '恢复此数据集的业务写入？'))) return;
+          if (!window.confirm(t(frozen ? '暂停报价工作台的业务写入？' : '恢复报价工作台的业务写入？'))) return;
           const next = await api({ action: 'backupFreeze', frozen, confirm: true, operationId: globalThis.crypto.randomUUID() });
           setState(next);
           connectionListeners.forEach(listener => listener(next));
@@ -1670,10 +1728,10 @@ function createUI(React, ctx, t, css) {
         `${batch.id} · ${batch.actorId} · ${batch.publishedAt || batch.createdAt} · ${batch.publishedRevision ?? t('待发布')}`,
         batch.publishedRevision != null && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => {
           const backup = await downloadBackup('export', '报价工作台回滚前备份.json');
-          if (!window.confirm(t('请核对已下载的回滚前备份。确认恢复此批次发布前的数据集？'))) return;
+          if (!window.confirm(t('请核对已下载的回滚前备份。确认恢复此批次发布前的工作台记录？'))) return;
           await api({ action: 'backupRollback', batchId: batch.id, confirm: true, revision: backup.revision, operationId: globalThis.crypto.randomUUID() });
           setBatches(await api({ action: 'backupBatches' }));
-          setMessage(t('数据集已回滚。'));
+          setMessage(t('报价工作台已回滚。'));
         }) }, t('回滚到发布前'))))),
       error && h('p', { className: 'qw-settings-error', role: 'alert' }, error),
       message && h('p', { className: 'qw-settings-status', role: 'status' }, message));
