@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 
 const kinds = ['products', 'factories', 'freights', 'history', 'containers'];
 const adapterVersion = 2;
@@ -7,6 +8,23 @@ const timeout = 15_000;
 const authorizationLifetime = 10 * 60_000;
 const oauthScopes = ['QwProduct', 'QwFactoryQuote', 'QwFreightQuote', 'QwCalculation', 'QwContainerPlan', 'QwContainerItem'];
 export const oauthCallbackPath = '/api/quote-workbench/oauth/callback';
+const desktopOAuthCallback = 'http://127.0.0.1' + oauthCallbackPath;
+
+function callbackPage(accepted) {
+    const nonce = randomUUID();
+    const message = accepted ? '请返回报价工作台查看授权结果。' : '授权请求已失效，请回到报价工作台重新发起授权。';
+    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>EspoCRM 授权</title><p>${message}</p>
+<script nonce="${nonce}">history.replaceState(null, '', location.pathname);${accepted ? 'window.close();' : ''}</script></html>`, {
+        status: accepted ? 200 : 400,
+        headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+            'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
+        },
+    });
+}
 
 function scopeKey(...parts) {
     return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -132,28 +150,95 @@ export class EspoStorage {
         return { ...configState(config), mapping, permissions, canManageBackups, canCost, userId, userName };
     }
 
-    beginAuthorization(input, origin) {
+    async beginAuthorization(input, origin) {
         const clientId = oauthClientId(input);
         if (!/^[a-zA-Z0-9_-]{1,100}$/.test(clientId)) throw Error('请填写有效的 EspoCRM OAuth 客户端 ID。');
         const config = { ...connectionConfig(input), authMode: 'oauth', clientId, grantId: randomUUID() };
-        const callback = new URL(oauthCallbackPath, origin);
+        const desktop = input.desktop === true;
+        const callback = desktop ? new URL(desktopOAuthCallback) : new URL(oauthCallbackPath, origin);
         const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(callback.hostname);
         if (callback.protocol !== 'https:' && !(callback.protocol === 'http:' && loopback)) {
             throw Error('请通过 HTTPS 或本机地址打开 DSH，以接收 EspoCRM 授权。');
         }
-        const redirectUri = callback.href;
         const state = randomBytes(32).toString('base64url');
         const verifier = randomBytes(32).toString('base64url');
         const expires = Date.now() + authorizationLifetime;
-        this.pendingAuth = { config, state, verifier, redirectUri, expires };
+        this.cancelAuthorization();
+        const pending = { config, state, verifier, expires, desktop };
+        this.pendingAuth = pending;
+        pending.timer = setTimeout(() => this.cancelAuthorization(state), authorizationLifetime);
+        pending.timer.unref();
+        if (desktop) {
+            try {
+                callback.port = await this.listenForAuthorization(pending);
+            } catch (error) {
+                this.cancelAuthorization(state);
+                throw error;
+            }
+        }
+        pending.redirectUri = callback.href;
 
         const authorize = new URL(config.url + '/oauth/authorize');
         authorize.search = new URLSearchParams({
-            response_type: 'code', client_id: clientId, redirect_uri: redirectUri,
+            response_type: 'code', client_id: clientId, redirect_uri: pending.redirectUri,
             scope: oauthScopes.join(' '), state, code_challenge_method: 'S256',
             code_challenge: createHash('sha256').update(verifier).digest('base64url'),
         });
         return { url: authorize.href, state };
+    }
+
+    async listenForAuthorization(pending) {
+        const server = createServer({ requestTimeout: 5000, headersTimeout: 5000 }, async (request, response) => {
+            const host = `127.0.0.1:${server.address()?.port}`;
+            if (request.method !== 'GET' || request.headers.host !== host || !request.url?.startsWith('/')) {
+                response.writeHead(404, { connection: 'close' }).end();
+                return;
+            }
+            let url;
+            try { url = new URL(request.url, 'http://' + host); } catch {}
+            if (url?.host !== host || url.pathname !== oauthCallbackPath) {
+                response.writeHead(404, { connection: 'close' }).end();
+                return;
+            }
+            const page = this.receiveAuthorization(url, pending);
+            response.writeHead(page.status, { ...Object.fromEntries(page.headers), connection: 'close' });
+            response.end(await page.text());
+        });
+        pending.server = server;
+        try {
+            await new Promise((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(0, '127.0.0.1', resolve);
+            });
+            if (this.pendingAuth !== pending) {
+                server.close();
+                throw Error('授权请求已失效，请重新发起授权。');
+            }
+            server.unref();
+            return String(server.address().port);
+        } catch {
+            throw Error('无法开启本机 EspoCRM 授权回调，请重新发起授权。');
+        }
+    }
+
+    cancelAuthorization(state) {
+        const pending = this.pendingAuth;
+        if (!pending || (state !== undefined && pending.state !== state)) return;
+        this.pendingAuth = null;
+        clearTimeout(pending.timer);
+        pending.server?.close();
+    }
+
+    receiveAuthorization(url, desktopAttempt) {
+        const pending = this.pendingAuth;
+        const accepted = pending?.verifier && pending.expires > Date.now() && !pending.callback &&
+            pending.state === url.searchParams.get('state') &&
+            (pending.desktop ? pending === desktopAttempt : !desktopAttempt);
+        if (accepted) {
+            pending.callback = { code: url.searchParams.get('code'), error: url.searchParams.get('error') };
+            pending.server?.close();
+        }
+        return callbackPage(accepted);
     }
 
     async finishAuthorization(input, signal) {
@@ -161,18 +246,31 @@ export class EspoStorage {
         if (!pending?.verifier || pending.expires <= Date.now() || pending.state !== input.state) {
             throw new CrmError('授权请求已失效，请重新发起授权。', 400);
         }
-        this.pendingAuth = null;
-        if (input.error || typeof input.code !== 'string' || !input.code || input.code.length > 8192) {
-            throw new CrmError('EspoCRM 授权未完成，请重新发起授权。', 400);
+        if (!pending.callback) return null;
+        const { code, error } = pending.callback;
+        const verifier = pending.verifier;
+        delete pending.verifier;
+        delete pending.callback;
+        try {
+            if (error || !code || code.length > 8192) {
+                throw new CrmError('EspoCRM 授权未完成，请重新发起授权。', 400);
+            }
+            const credential = await this.token(pending.config, {
+                grant_type: 'authorization_code', code,
+                redirect_uri: pending.redirectUri, code_verifier: verifier,
+            }, signal);
+            const state = await this.call(pending.config, credential, { action: 'status' }, signal);
+            this.validateStatus(state);
+            if (this.pendingAuth !== pending || pending.expires <= Date.now()) {
+                throw new CrmError('授权请求已失效，请重新发起授权。', 400);
+            }
+            pending.credential = credential;
+            pending.userId = state.userId;
+            return this.verified(pending.config, state);
+        } catch (error) {
+            this.cancelAuthorization(pending.state);
+            throw error;
         }
-        const credential = await this.token(pending.config, {
-            grant_type: 'authorization_code', code: input.code,
-            redirect_uri: pending.redirectUri, code_verifier: pending.verifier,
-        }, signal);
-        const state = await this.call(pending.config, credential, { action: 'status' }, signal);
-        this.validateStatus(state);
-        this.pendingAuth = { config: pending.config, state: pending.state, expires: pending.expires, credential, userId: state.userId };
-        return this.verified(pending.config, state);
     }
 
     async saveAuthorization(input, signal) {
@@ -187,7 +285,7 @@ export class EspoStorage {
         this.validateStatus(state);
         if (state.userId !== pending.userId) throw new CrmError('EspoCRM 授权身份已改变，请重新授权。', 412);
         const result = await this.saveConnection(pending.config, pending.credential, state);
-        this.pendingAuth = null;
+        this.cancelAuthorization(pending.state);
         return result;
     }
 
@@ -224,7 +322,7 @@ export class EspoStorage {
         await editor.edit(entry, current => ({ ...current, crmEnabled: false, crmOAuthGrantId: '' }));
         this.saved = { ...config, enabled: false, grantId: '' };
         this.cached = this.connection = this.failure = this.reading = null;
-        this.pendingAuth = null;
+        this.cancelAuthorization();
         if (config.authMode === 'oauth') await this.forgetCredential(config);
         return this.state();
     }

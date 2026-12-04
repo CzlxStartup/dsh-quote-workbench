@@ -1587,9 +1587,11 @@ function createUI(React, ctx, t, css) {
     const [authMode, setAuthMode] = useState('oauth'), [clientId, setClientId] = useState('');
     const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
     const [verified, setVerified] = useState(null), [batches, setBatches] = useState(null);
+    const [authorizationUrl, setAuthorizationUrl] = useState('');
     const restoreFile = useRef(null);
     const oauthAttempt = useRef(null);
-    const callbackUrl = window.location.origin + '/api/quote-workbench/oauth/callback';
+    const desktop = window.location.protocol === 'dsh-app:';
+    const callbackUrl = (desktop ? 'http://127.0.0.1' : window.location.origin) + '/api/quote-workbench/oauth/callback';
     useEffect(() => {
       const controller = new AbortController();
       api({ action: 'crmState', probe: true }, controller.signal).then(current => {
@@ -1630,39 +1632,63 @@ function createUI(React, ctx, t, css) {
     function resetVerification() {
       oauthAttempt.current?.close();
       oauthAttempt.current = null;
+      if (authorizationUrl) setMessage('');
+      setAuthorizationUrl('');
       setVerified(null);
     }
     function authorize() {
-      resetVerification();
-      const popup = window.open('about:blank', '_blank');
-      if (!popup) {
-        setError(t('请允许浏览器打开 EspoCRM 授权窗口。'));
-        return;
-      }
-      popup.opener = null;
-      return run(async () => {
-        try {
-          const { url: authorizeUrl, state: oauthState } = await api({ action: 'crmOAuthStart', url, clientId });
-          const channel = new BroadcastChannel('quote-workbench-espo-oauth');
-          oauthAttempt.current = channel;
-          channel.onmessage = ({ data }) => {
-            if (!data || data.state !== oauthState) return;
-            channel.close();
-            oauthAttempt.current = null;
-            void run(async () => {
-              const next = await api({ action: 'crmOAuthFinish', state: oauthState, code: data.code, error: data.error });
-              setVerified({ ...next, oauthState });
-              setMessage(t('EspoCRM 授权通过，请核对账号后保存。'));
-            });
-          };
-          popup.location.replace(authorizeUrl);
-          setMessage(t('请在新窗口登录 EspoCRM 并确认授权。'));
-        } catch (error) {
-          popup.close();
-          resetVerification();
-          throw error;
+        resetVerification();
+        let popup;
+        if (!desktop) {
+            try {
+                popup = window.open('about:blank', '_blank');
+                if (popup) popup.opener = null;
+            } catch { /* 可以通过授权链接继续。 */ }
         }
-      });
+        const controller = new AbortController();
+        let timer;
+        oauthAttempt.current = { close() {
+            controller.abort();
+            clearTimeout(timer);
+            popup?.close();
+        } };
+        return run(async () => {
+            try {
+                const { url: authorizeUrl, state: oauthState } = await api({ action: 'crmOAuthStart', url, clientId, desktop }, controller.signal);
+                if (controller.signal.aborted) return;
+                setAuthorizationUrl(authorizeUrl);
+                setMessage(t('请在浏览器中登录 EspoCRM 并确认授权，然后返回此页面。'));
+                try {
+                    // 桌面端把实际的 HTTP(S) 地址交给系统浏览器，即使返回值为空。
+                    if (desktop) window.open(authorizeUrl, '_blank', 'noopener');
+                    else popup?.location.replace(authorizeUrl);
+                } catch { /* 可以通过授权链接继续。 */ }
+
+                const check = async () => {
+                    try {
+                        const next = await api({ action: 'crmOAuthFinish', state: oauthState }, controller.signal);
+                        if (controller.signal.aborted) return;
+                        if (!next) {
+                            timer = setTimeout(check, 1500);
+                            return;
+                        }
+                        resetVerification();
+                        setVerified({ ...next, oauthState });
+                        setMessage(t('EspoCRM 授权通过，请核对账号后保存。'));
+                    } catch (error) {
+                        if (controller.signal.aborted) return;
+                        resetVerification();
+                        setMessage('');
+                        setError(error.message);
+                    }
+                };
+                timer = setTimeout(check, 1500);
+            } catch (error) {
+                if (controller.signal.aborted) return;
+                resetVerification();
+                throw error;
+            }
+        });
     }
     async function downloadBackup(action, filename) {
       const data = await api({ action });
@@ -1706,6 +1732,10 @@ function createUI(React, ctx, t, css) {
           h('button', { type: 'button', disabled: busy || !url.trim() || !clientId.trim(), onClick: authorize }, t('前往 EspoCRM 授权')) :
           h('button', { type: 'button', disabled: busy || !url.trim(), onClick: () => configure(false) }, t('测试连接')),
         h('button', { type: 'button', disabled: busy || !verified || (authMode === 'oauth' && !verified.oauthState), onClick: () => configure(true) }, t('保存并启用'))),
+      authorizationUrl && h(React.Fragment, null,
+          h('a', { href: authorizationUrl, target: '_blank', rel: 'noopener noreferrer' }, t('打开 EspoCRM 授权链接')),
+          h('label', { className: 'qw-settings-field' }, h('span', null, t('可复制的授权链接')),
+              h('input', { value: authorizationUrl, readOnly: true, onFocus: e => e.target.select() }))),
       verified?.userName && h('p', { className: 'qw-note' }, t('已验证账号'), ' · ', verified.userName),
       verified?.mapping && h('ul', null, Object.keys(entityLabels).filter(kind => verified.mapping[kind]).map(kind => {
         const access = verified.permissions[kind];

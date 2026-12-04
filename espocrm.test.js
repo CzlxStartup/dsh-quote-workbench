@@ -142,19 +142,24 @@ test('binds personal authorization to the requested CRM connection and refreshes
         return Response.json({ value: { ...status, userName: 'Sales User' } });
     });
     const input = { url: crmUrl, clientId: 'client-a', authMode: 'oauth' };
-    const authorization = storage.beginAuthorization(input, 'http://localhost:3000');
+    const authorization = await storage.beginAuthorization(input, 'http://localhost:3000');
     const authorizeUrl = new URL(authorization.url);
     assert.equal(authorizeUrl.origin, crmUrl);
     assert.equal(authorizeUrl.pathname, '/oauth/authorize');
     assert.equal(authorizeUrl.searchParams.get('state'), authorization.state);
     assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256');
     challenge = authorizeUrl.searchParams.get('code_challenge');
-    await assert.rejects(storage.finishAuthorization({ state: 'wrong', code: 'approved-code' }), /授权请求已失效/);
-    const verified = await storage.finishAuthorization({ state: authorization.state, code: 'approved-code' });
+    await assert.rejects(storage.finishAuthorization({ state: 'wrong' }), /授权请求已失效/);
+    assert.equal(await storage.finishAuthorization({ state: authorization.state, code: 'approved-code' }), null);
+    const callback = new URL(authorizeUrl.searchParams.get('redirect_uri'));
+    callback.search = new URLSearchParams({ state: authorization.state, code: 'approved-code' });
+    assert.equal(storage.receiveAuthorization(callback).status, 200);
+    assert.equal(storage.receiveAuthorization(callback).status, 400);
+    const verified = await storage.finishAuthorization({ state: authorization.state });
     assert.equal(verified.userName, 'Sales User');
     assert.equal(storage.configured(), false);
     assert.equal(records.size, 0);
-    await assert.rejects(storage.finishAuthorization({ state: authorization.state, code: 'approved-code' }), /授权请求已失效/);
+    await assert.rejects(storage.finishAuthorization({ state: authorization.state }), /授权请求已失效/);
 
     const save = { ...input, action: 'crmSave', oauthState: authorization.state };
     await assert.rejects(storage.configure({ ...save, url: 'https://other.example' }), /请先使用当前设置/);
@@ -171,4 +176,26 @@ test('binds personal authorization to the requested CRM connection and refreshes
     assert.equal(refreshes, 1);
     assert.equal([...records.values()][0].payload.refreshToken, 'rotated-refresh');
     assert.equal(restarted.state().userName, 'Sales User');
+});
+
+test('desktop authorization accepts the matching callback through its temporary loopback server', async t => {
+    const storage = new EspoStorage({}, {});
+    t.after(() => storage.cancelAuthorization());
+    const { url, state } = await storage.beginAuthorization({
+        url: 'http://crm.local', clientId: 'client-a', desktop: true,
+    }, 'dsh-app://app');
+    const callback = new URL(new URL(url).searchParams.get('redirect_uri'));
+    assert.equal(callback.hostname, '127.0.0.1');
+    assert.equal(callback.pathname, '/api/quote-workbench/oauth/callback');
+    assert.ok(callback.port);
+    callback.search = new URLSearchParams({ state: 'wrong', error: 'access_denied' });
+    assert.equal((await fetch(callback)).status, 400);
+    callback.searchParams.set('state', state);
+    assert.equal(storage.receiveAuthorization(callback).status, 400);
+    assert.equal(await storage.finishAuthorization({ state }), null);
+    const result = await fetch(callback);
+    assert.equal(result.status, 200);
+    assert.match(await result.text(), /请返回报价工作台查看授权结果/);
+    await assert.rejects(storage.finishAuthorization({ state }), /授权未完成/);
+    await assert.rejects(fetch(callback), /fetch failed/);
 });

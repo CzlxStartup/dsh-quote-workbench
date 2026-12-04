@@ -98,7 +98,7 @@ const addDays = (value, days) => {
   const [year, month, day] = value.split('-').map(Number);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 };
-async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest } = {}) {
+async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest, oauth } = {}) {
   const driver = renderer(), requests = [], downloads = [], sessionValues = storedSession || new Map();
   const memory = { revision: 7, factories: [], products: [], history: [], freights: [], containers: [], ...copy(seed) };
   class FakeBlob {
@@ -107,9 +107,14 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
   const sandbox = vm.createContext({
     AbortController, console, Blob: FakeBlob, atob,
     URL: { createObjectURL: () => 'blob:quote-test', revokeObjectURL: () => {} },
-    setTimeout: () => {},
+    setTimeout: callback => { oauth?.checks.add(callback); return callback; },
+    clearTimeout: callback => oauth?.checks.delete(callback),
     document: { createElement: () => ({ href: '', download: '', click() { downloads.push(this.download); } }) },
-    window: { confirm: () => true, location: { origin: 'http://localhost:3000' } },
+    window: {
+      confirm: () => true,
+      location: { origin: 'http://localhost:3000', protocol: oauth?.desktop ? 'dsh-app:' : 'http:' },
+      open: (...args) => { oauth.opened.push(args); return null; },
+    },
     sessionStorage: {
       getItem: key => sessionValues.has(key) ? sessionValues.get(key) : null,
       setItem: (key, value) => { sessionValues.set(key, String(value)); },
@@ -122,6 +127,9 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
       let value;
       if (input.action === 'crmState') value = { enabled: false, scope: 'local' };
       else if (input.action === 'crmTest' && crmTest) value = crmTest;
+      else if (input.action === 'crmOAuthStart' && oauth) value = { url: oauth.url, state: 'oauth-state' };
+      else if (input.action === 'crmOAuthFinish' && oauth) value = oauth.result || null;
+      else if (input.action === 'crmSave' && oauth) value = { enabled: true, ...oauth.result };
       else if (input.action === 'list') value = memory;
       else if (input.action === 'settings') value = { effective: null };
       else if (input.action === 'models') value = { providers: [], defaultModel: null };
@@ -209,6 +217,39 @@ test('CRM connection test shows business labels for the six API entities', async
   assert.deepEqual(names, ['产品目录', '工厂报价', '货代报价', '报价核算', '同柜方案', '同柜明细']);
   assert.doesNotMatch(text(app.tree), /Qw[A-Z]/);
 });
+
+for (const desktop of [true, false]) {
+    test(`OAuth authorization continues when ${desktop ? 'desktop opens the browser without a window handle' : 'the web popup is blocked'}`, async t => {
+        const oauth = { desktop, url: 'http://crm.local/oauth/authorize?state=oauth-state', opened: [], checks: new Set() };
+        const app = await mount(t, {}, [], null, { component: 'Settings', oauth });
+        assert.equal(app.field('OAuth 回调地址').props.value,
+            `http://${desktop ? '127.0.0.1' : 'localhost:3000'}/api/quote-workbench/oauth/callback`);
+        await app.change('EspoCRM 站点地址', 'http://crm.local');
+        await app.change('OAuth 客户端 ID', 'client-a');
+        await app.click('前往 EspoCRM 授权');
+
+        assert.equal(app.requests.at(-1).desktop, desktop);
+        assert.deepEqual(oauth.opened, desktop ? [[oauth.url, '_blank', 'noopener']] : [['about:blank', '_blank']]);
+        assert.equal(app.field('可复制的授权链接').props.value, oauth.url);
+        assert.equal(all(app.tree, node => node.type === 'a' && node.props.href === oauth.url).length, 1);
+        assert.equal(app.button('保存并启用').props.disabled, true);
+        async function check() {
+            const callback = one([...oauth.checks], 'scheduled authorization check');
+            oauth.checks.delete(callback);
+            await callback();
+            await app.flush();
+        }
+        await check();
+        assert.deepEqual(app.requests.at(-1), { action: 'crmOAuthFinish', state: 'oauth-state' });
+        assert.equal(app.button('保存并启用').props.disabled, true);
+        oauth.result = { userName: 'Sales User' };
+        await check();
+        assert.match(text(app.tree), /已验证账号 · Sales User/);
+        assert.equal(all(app.tree, node => node.type === 'a' && node.props.href === oauth.url).length, 0);
+        await app.click('保存并启用');
+        assert.equal(app.requests.at(-1).oauthState, 'oauth-state');
+    });
+}
 
 test('same-container entry falls back to weight, then recalculates by volume and saves the plan', async t => {
   const values = { sell: 5, buy: 14, fx: 7, tax: 13, rebate: 13, transport: 0, credit: 0, interest: 0, months: 0 };

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import schema from '@deepseek-ai/schemastery';
 import { QuoteWorkbench } from './service.js';
@@ -14,25 +13,6 @@ export const Config = schema.object({
     crmOAuthClientId: schema.string().default('').volatile(),
     crmOAuthGrantId: schema.string().default('').volatile(),
 });
-
-function oauthCallbackPage() {
-    const nonce = randomUUID();
-    return new Response(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<title>EspoCRM 授权</title><p>请返回报价工作台查看授权结果。</p>
-<script nonce="${nonce}">
-const params = new URLSearchParams(location.search);
-history.replaceState(null, '', location.pathname);
-const channel = new BroadcastChannel('quote-workbench-espo-oauth');
-channel.postMessage({ state: params.get('state'), code: params.get('code'), error: params.get('error') });
-channel.close();
-window.close();
-</script></html>`, { headers: {
-        'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-store',
-        'referrer-policy': 'no-referrer',
-        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`,
-    } });
-}
 
 export async function apply(ctx, config) {
   // 仅校验存储的“形状”（顶层字段与类型），不在此处对每条业务记录做严格校验。
@@ -77,12 +57,13 @@ export async function apply(ctx, config) {
     setContainers: (containers, revision) => persist(current => ({ ...current, containers, revision })),
   };
   const crm = new EspoStorage(ctx, config);
+  ctx.effect(() => () => crm.cancelAuthorization());
   const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection, crm);
 
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
   ctx.effect(() => ctx.connection.fetch.register({
     path: oauthCallbackPath, methods: ['GET'],
-    fetch: oauthCallbackPage,
+    fetch: request => crm.receiveAuthorization(new URL(request.url)),
   }));
   // Exact route on the shared, authenticated /api channel used by the Web GUI.
   ctx.effect(() => ctx.connection.fetch.register({
