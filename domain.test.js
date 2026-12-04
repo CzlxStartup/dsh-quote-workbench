@@ -234,6 +234,8 @@ test('same-container reports invalid input in Chinese and keeps compatible backu
   assert.equal(d.validateDatabase(backup), backup);
   const withContainer = { ...backup, containers: [{ container: plan, date: '2026-11-25T03:00:00Z' }] };
   assert.equal(d.validateDatabase(withContainer), withContainer);
+  const restored = { ...backup, containers: [{ container: plan, date: null, sourceTimePrecision: 'unknown' }] };
+  assert.equal(d.validateDatabase(restored), restored);
   assert.throws(() => d.validateDatabase({ ...backup, containers: null }), /同柜核算记录须为数组/);
   assert.throws(() => d.validateDatabase({ ...backup, containers: [{ container: plan, date: 'invalid' }] }), /同柜核算第 1 条.*保存时间/);
   assert.throws(() => d.validateDatabase({ ...backup, containers: [{ ...withContainer.containers[0], container: { ...plan, items: [invalid] } }] }), /同柜核算第 1 条.*未填写完整/);
@@ -314,6 +316,9 @@ test('record and backup validators throw Chinese errors and preserve legacy hist
   delete values.seaMax; delete values.rebate;
   const db={factories:[factory],freights:[freight()],history:[history]};
   const before=JSON.stringify(db); assert.equal(d.validateDatabase(db),db); assert.equal(JSON.stringify(db),before);
+  const restored = { ...history, date: null, sourceTimePrecision: 'unknown' };
+  assert.equal(d.validateRecord('history', restored), restored);
+  assert.throws(() => d.validateRecord('history', { ...history, date: null }), /保存时间/);
   const usdValues={...input('usd')}; delete usdValues.seaMax;
   const usdHistory={mode:'usd',values:usdValues,result:d.calculate(usdValues,'usd'),date:'2026-11-11T00:00:00Z'};
   assert.equal(d.validateRecord('history',usdHistory),usdHistory);

@@ -359,7 +359,13 @@ export class QuoteWorkbench {
         const result = validateContainerPlan(container);
         const previous = db.containers[index];
         const date = new Date().toISOString();
-        const saved = { id: previous?.id ?? randomUUID(), date: previous?.date ?? date, container, result };
+        const saved = {
+            ...previous,
+            id: previous?.id ?? randomUUID(),
+            date: previous?.date === undefined ? date : previous.date,
+            container,
+            result,
+        };
         if (previous) db.containers[index] = { ...saved, updatedAt: date };
         else db.containers.unshift(saved);
       }

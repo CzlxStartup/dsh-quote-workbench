@@ -387,6 +387,10 @@ function validDate(s) {
   const d = new Date(`${s}T00:00:00Z`);
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0,10) === s;
 }
+function validSavedDate(record) {
+    return (record.date === null && record.sourceTimePrecision === 'unknown') ||
+        (text(record.date) && Number.isFinite(Date.parse(record.date)));
+}
 /** Return the same record or throw an Error with a Chinese explanation. */
 function validateRecord(kind, r) {
   if (!object(r)) throw new Error('记录必须是有效对象。');
@@ -441,7 +445,7 @@ function validateRecord(kind, r) {
     const resultOK = result => object(result) && keys.every(k => Number.isFinite(result[k]));
     if (!resultOK(r.result)) throw new Error('核算记录缺少有效计算结果。');
     if (r.highFreightResult != null && !resultOK(r.highFreightResult)) throw new Error('核算记录的最高运费计算结果无效。');
-    if (!text(r.date) || !Number.isFinite(Date.parse(r.date))) throw new Error('核算记录缺少有效保存时间。');
+    if (!validSavedDate(r)) throw new Error('核算记录缺少有效保存时间。');
   } else throw new Error('未知记录类型。');
   return r;
 }
@@ -465,7 +469,7 @@ function validateDatabase(data) {
     if (!Array.isArray(data.containers)) throw new Error('同柜核算记录须为数组。');
     Array.from(data.containers).forEach((record, index) => {
       try {
-        if (!object(record) || !text(record.date) || !Number.isFinite(Date.parse(record.date))) throw new Error('缺少有效保存时间。');
+        if (!object(record) || !validSavedDate(record)) throw new Error('缺少有效保存时间。');
         validateContainerPlan(record.container);
       } catch (error) {
         throw new Error(`同柜核算第 ${index + 1} 条：${error.message}`);
