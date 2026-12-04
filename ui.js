@@ -18,14 +18,20 @@ function createUI(React, ctx, t, css) {
   const range = (a, b, format = fmt) => a === b ? format(a) : `${format(Math.min(a,b))} ～ ${format(Math.max(a,b))}`;
   const factoryForm = (row, derive = true, defaultQuoteDate = true) => {
     // New quotes default to today and stay editable; a stated period such as "30 days" becomes quoteDate + 30 days.
-    const quoteDate = normalizeFactoryDate(row?.quoteDate) || (defaultQuoteDate ? localDateString() : '');
+    const quoteDate = normalizeFactoryDate(row?.quoteDate) || (defaultQuoteDate ? businessDateString() : '');
     const plan = derive ? factoryValidity(quoteDate, row?.validity) : null;
     return { ...emptyForm(factoryFields), ...row, quoteDate, validity: normalizeFactoryDate(row?.validity) || plan?.date || '' };
   };
   const blankProduct = { name: '', cas: '', hazard: '', tax: null, rebate: null };
   const usableFactory = row => row && ['RMB','USD'].includes(row.currency) && ['吨','公斤'].includes(row.unit) && Number.isFinite(Number(row.price)) && Number(row.price) > 0;
-  const timestamp = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString('zh-CN') : '未记录';
+  const timestamp = value => value && Number.isFinite(Date.parse(value))
+    ? (/^\d{4}-\d{2}-\d{2}$/.test(value) ? value : new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }))
+    : '未记录';
   const modeLabels = { rmb: '人民币采购', usd: '美元采购', own: '自有工厂倒推' };
+  const entityLabels = {
+    products: '产品目录', factories: '工厂报价', freights: '货代报价',
+    history: '报价核算', containers: '同柜方案', items: '同柜明细',
+  };
   // Panel zoom behaves like browser page zoom and stays below the host app.
   const zoomStorageKey = 'quote-workbench.zoom', zoomSteps = [0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5];
   const clampZoom = value => zoomSteps.reduce((best, step) => Math.abs(step - value) < Math.abs(best - value) ? step : best, 1);
@@ -104,30 +110,35 @@ function createUI(React, ctx, t, css) {
       historySource: null,
     };
   }
-  let memoryDraft = null;
+  const memoryDraft = new Map();
+  const draftKey = scope => scope === 'local' ? draftStorageKey : draftStorageKey + '.' + scope;
+  const connectionListeners = new Set();
   const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-  function readDraft() {
+  function readDraft(scope) {
     const empty = blankDraft();
     let stored = null, canStore = false;
     try {
       if (typeof sessionStorage !== 'undefined') {
         canStore = true;
-        const raw = sessionStorage.getItem(draftStorageKey);
+        const raw = sessionStorage.getItem(draftKey(scope));
         if (raw) stored = JSON.parse(raw);
       }
     } catch { stored = null; }
-    if (!canStore || !stored) stored = memoryDraft;
+    if (!canStore || !stored) stored = memoryDraft.get(scope);
     if (!isRecord(stored) || !Number.isFinite(stored.savedAt) || Date.now() - stored.savedAt > draftTtlMs) {
-      if (canStore) { try { sessionStorage.removeItem(draftStorageKey); } catch { /* 存储不可用 */ } }
-      memoryDraft = null;
+      if (canStore) { try { sessionStorage.removeItem(draftKey(scope)); } catch { /* 存储不可用 */ } }
+      memoryDraft.delete(scope);
       return empty;
     }
+    empty.editBases = isRecord(stored.editBases) ? stored.editBases : {};
+    empty.freightEditing = typeof stored.freightEditing === 'string' ? stored.freightEditing : null;
+    empty.pendingWrite = isRecord(stored.pendingWrite) ? stored.pendingWrite : null;
     if (tabKeys.includes(stored.tab)) empty.tab = stored.tab;
 
     const factory = isRecord(stored.factory) ? stored.factory : {};
     const form = isRecord(factory.form) ? { ...empty.factory.form, ...factory.form } : empty.factory.form;
     const pending = Array.isArray(factory.pending) ? factory.pending.filter(isRecord) : [];
-    if (!normalizeFactoryDate(form.quoteDate) && !factory.editing && !pending[0]?.id) form.quoteDate = localDateString();
+    if (!normalizeFactoryDate(form.quoteDate) && !factory.editing && !pending[0]?.id) form.quoteDate = businessDateString();
     empty.factory = {
       form,
       raw: typeof factory.raw === 'string' ? factory.raw : '',
@@ -185,10 +196,10 @@ function createUI(React, ctx, t, css) {
     empty.historySource = typeof stored.historySource === 'string' ? stored.historySource : null;
     return empty;
   }
-  function writeDraft(draft) {
-    memoryDraft = draft;
+  function writeDraft(scope, draft) {
+    memoryDraft.set(scope, draft);
     try {
-      if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(draftStorageKey, JSON.stringify(draft));
+      if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(draftKey(scope), JSON.stringify(draft));
     } catch { /* 存储不可用时只保留内存草稿 */ }
   }
   async function api(input, signal) {
@@ -197,7 +208,7 @@ function createUI(React, ctx, t, css) {
     if (!response.ok) {
       const message = result.error || `HTTP ${response.status}`;
       const stale = ['未知操作', '仅支持更新工厂报价', '仅支持更新工厂报价或产品'].includes(message);
-      throw Error(stale ? '报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。' : message);
+      throw Object.assign(Error(stale ? '报价工作台服务端仍是旧版本，请完全退出并重启 Harness，或重新启用报价工作台插件后再试。' : message), { status: response.status, conflict: result.conflict, operationId: result.operationId });
     }
     return result.value;
   }
@@ -353,11 +364,32 @@ function createUI(React, ctx, t, css) {
     }));
   }
   function App() {
+    const [connection, setConnection] = useState(null);
+    useEffect(() => {
+      const controller = new AbortController();
+      connectionListeners.add(setConnection);
+      api({ action: 'crmState', probe: true }, controller.signal).then(setConnection).catch(error => {
+        if (!controller.signal.aborted) setConnection({ enabled: true, error: error.message });
+      });
+      return () => { controller.abort(); connectionListeners.delete(setConnection); };
+    }, []);
+    if (!connection) return h('div', { className: 'qw-root' }, t('正在加载报价记录…'));
+    const scope = connection.scope ?? (connection.enabled ? 'unverified' : 'local');
+    return h(Workbench, { key: scope, draftScope: scope, connectionHint: connection, setConnection });
+  }
+  function Workbench({ draftScope, connectionHint, setConnection }) {
     useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
     const restoredRef = useRef(null);
-    if (!restoredRef.current) restoredRef.current = readDraft();
+    if (!restoredRef.current) restoredRef.current = readDraft(draftScope);
     const restored = restoredRef.current, calcCache = restored.calc;
-    const [db, setDb] = useState(null), [tab, setTab] = useState(restored.tab), [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
+    const [db, setDb] = useState(connectionHint.enabled ? { revision: null, factories: [], products: [], freights: [], history: [], containers: [] } : null), [tab, setTab] = useState(restored.tab), [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
+    const [connection, setWorkConnection] = useState(connectionHint);
+    useEffect(() => setWorkConnection(connectionHint), [connectionHint]);
+    const [importReport, setImportReport] = useState(null);
+    const [unknownOperation, setUnknownOperation] = useState(restored.pendingWrite?.request.operationId ?? null);
+    const [conflict, setConflict] = useState(null), [conflictChoices, setConflictChoices] = useState({});
+    const [freightEditing, setFreightEditing] = useState(restored.freightEditing ?? null);
+    const editBases = useRef(restored.editBases ?? {}), pendingWrite = useRef(restored.pendingWrite ?? null);
     const [mode, setMode] = useState(restored.calc.mode), [v, setV] = useState(restored.calc.drafts[restored.calc.mode]);
     const [containerState, setContainerState] = useState(restored.container);
     const [factory, setFactory] = useState(restored.factory.form), [freight, setFreight] = useState(restored.freight);
@@ -365,7 +397,8 @@ function createUI(React, ctx, t, css) {
     const [parseModel, setParseModel] = useState(null), [parsing, setParsing] = useState(false);
     const [editing, setEditing] = useState(restored.factory.editing), [product, setProduct] = useState(restored.product), [productEditing, setProductEditing] = useState(restored.productEditing), [catalogSearch, setCatalogSearch] = useState(restored.catalogSearch);
     const [historyFilter, setHistoryFilter] = useState(restored.historyFilter);
-    const [includeCosting, setIncludeCosting] = useState(true);
+    const [costingRequested, setIncludeCosting] = useState(true);
+    const includeCosting = costingRequested && connection.canCost !== false;
     const [zoom, setZoom] = useState(readZoom);
     const fileInput = useRef(null), lock = useRef(false), autofill = useRef({ calc: { rmb: '', usd: '', own: '' }, factory: '', factoryHazard: '', rates: { rmb: {}, usd: {}, own: {} }, factoryRates: {}, factoryValidity: null }), rootRef = useRef(null), draftSnapshot = useRef(null);
     const products = db ? catalogProducts(db) : [];
@@ -380,13 +413,14 @@ function createUI(React, ctx, t, css) {
         calc: calcCache,
         freight, product, productEditing, catalogSearch, historyFilter,
         selected, selectedHistory, historySource, container: containerState,
+        editBases: editBases.current, pendingWrite: pendingWrite.current, freightEditing,
         savedAt: Date.now(),
       };
       draftSnapshot.current = draft;
-      writeDraft(draft);
-    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource, containerState]);
+      writeDraft(draftScope, draft);
+    }, [tab, mode, v, source, factory, raw, pending, index, editing, freight, product, productEditing, catalogSearch, historyFilter, selected, selectedHistory, historySource, containerState, freightEditing, draftScope]);
     // 离开工作台时刷新时间戳：之后 5 分钟内回来仍能恢复，超时才清空。
-    useEffect(() => () => { if (draftSnapshot.current) writeDraft({ ...draftSnapshot.current, savedAt: Date.now() }); }, []);
+    useEffect(() => () => { if (draftSnapshot.current) writeDraft(draftScope, { ...draftSnapshot.current, pendingWrite: pendingWrite.current, savedAt: Date.now() }); }, []);
     function casFields(old, value, key, scope) {
       const match = normalizeCas(value) && products.find(row => normalizeCas(row.cas) === normalizeCas(value));
       const marker = scope === 'factory' ? autofill.current.factory : autofill.current.calc[mode];
@@ -432,8 +466,8 @@ function createUI(React, ctx, t, css) {
     }
     function changeFreight(key, value) {
       setFreight(old => key === 'transportMode'
-        ? { ...old, transportMode: value, quantityUnit: '公斤', bulky: '否' }
-        : { ...old, [key]: value });
+        ? { ...old, transportMode: value, containerType: '', quantity: null, quantityUnit: '公斤', bulky: '否', volume: null }
+        : { ...old, [key]: value, ...(key === 'bulky' && value === '否' ? { volume: null } : {}) });
     }
     function freightRecord(form) {
       const record = {
@@ -464,6 +498,7 @@ function createUI(React, ctx, t, css) {
       draftFormRef.current.focus();
     }, [tab, factory, v]);
     function openFactory(row, editingOriginal) {
+      if (editingOriginal) remember('factories', row);
       const { id, createdAt, updatedAt, ...fields } = row;
       focusCopiedDraft.current = !editingOriginal;
       setEditing(editingOriginal ? id : null);
@@ -482,14 +517,43 @@ function createUI(React, ctx, t, css) {
       setEditing(null); setPending(records); setIndex(0); autofill.current.factory = ''; autofill.current.factoryHazard = ''; autofill.current.factoryRates = {};
       loadFactoryForm(records[0]);
     }
+    function receive(next) {
+      if (next?.connection) {
+        setWorkConnection(next.connection);
+        if (next.connection.scope !== draftScope) {
+          setConnection(next.connection);
+          return;
+        }
+      }
+      if (Array.isArray(next?.factories)) {
+        setDb(old => !old || !Number.isSafeInteger(old.revision) || next.revision >= old.revision ? next : old);
+        setSelected(old => old.filter(id => next.freights.some(row => row.id === id)));
+        setSelectedHistory(old => old.filter(id => next.history.some(row => row.id === id && !row.restricted)));
+      }
+    }
+    function refreshFailed(error) {
+      if (error.status === 401 || error.status === 403 || (connection.enabled && error.status === 412)) {
+        setDb(null);
+        setConnection({ ...connection, scope: null, canCost: false, error: error.message });
+      }
+      setError(error.message);
+    }
+    async function refresh(signal) {
+      try { receive(await api({ action: 'list' }, signal)); }
+      catch (error) { if (!signal?.aborted) refreshFailed(error); }
+    }
     useEffect(() => {
       const controller = new AbortController();
-      Promise.all([api({ action: 'list' }, controller.signal), api({ action: 'settings' }, controller.signal)])
-        .then(([next, settings]) => { setDb(next); setParseModel({ label: settings.effective?.label ?? null }); })
-        .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
-      return () => controller.abort();
-    }, []);
-    useEffect(() => { if (historySource && db && !db.history.some(row => row.id === historySource)) setHistorySource(null); }, [historySource, db]);
+      refresh(controller.signal);
+      api({ action: 'settings' }, controller.signal)
+        .then(settings => setParseModel({ label: settings.effective?.label ?? null }))
+        .catch(e => { if (!controller.signal.aborted) setError(e.message); });
+      if (!connectionHint.enabled || typeof setInterval !== 'function') return () => controller.abort();
+      const timer = setInterval(() => {
+        if (!lock.current && !document.hidden && rootRef.current?.getClientRects().length) refresh(controller.signal);
+      }, 120000);
+      return () => { controller.abort(); clearInterval(timer); };
+    }, [draftScope]);
     useEffect(() => { try { if (typeof localStorage !== 'undefined') localStorage.setItem(zoomStorageKey, String(zoom)); } catch { /* 隐私模式或宿主禁用存储时保持当前缩放 */ } }, [zoom]);
     useEffect(() => {
       if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -509,12 +573,85 @@ function createUI(React, ctx, t, css) {
     async function run(fn) {
       if (lock.current) return;
       lock.current = true; setBusy(true); setError(''); setMessage('');
-      try { await fn(); } catch (e) { setError(e.message); } finally { lock.current = false; setBusy(false); }
+      try { await fn(); } catch (e) { refreshFailed(e); } finally { lock.current = false; setBusy(false); }
     }
-    async function mutate(input) { const next = await api({ ...input, revision: db.revision }); setDb(next); setSelected([]); setSelectedHistory([]); setMessage(t('已保存。')); }
+    function remember(kind, row) {
+      if (connection.enabled && row?.recordVersion) {
+        editBases.current[kind + ':' + row.id] = { row, revision: db.revision };
+      }
+    }
+    async function submit(input, base) {
+      if (!connection.enabled) return api({ ...input, revision: db.revision });
+      if (connection.frozen && !['import', 'backupRollback'].includes(input.action)) throw Error('该数据集已冻结业务写入。');
+      if (!Number.isSafeInteger(db?.revision) || connection.stale || !connection.scope) throw Error('请连接 EspoCRM 并刷新记录后再保存。');
+      const data = { ...input };
+      const signature = JSON.stringify(data);
+      const pending = pendingWrite.current;
+      if (unknownOperation && pending?.signature !== signature) throw Error('请先查询上一次提交的状态，再保存不同内容。');
+      const request = pending?.signature === signature ? pending.request : {
+        ...data, revision: base?.revision ?? db.revision, recordVersion: base?.row?.recordVersion,
+        baseRecord: base?.row, operationId: globalThis.crypto.randomUUID(),
+      };
+      pendingWrite.current = { signature, request };
+      try {
+        const next = await api(request);
+        pendingWrite.current = null;
+        setUnknownOperation(null);
+        setConflict(null);
+        return next;
+      } catch (error) {
+        if (error.conflict?.latest || error.conflict?.draft) {
+          setConflict({ ...error.conflict, input: data });
+          setConflictChoices({});
+        }
+        if (error.operationId || !error.status || error.status >= 500) setUnknownOperation(request.operationId);
+        else { pendingWrite.current = null; setUnknownOperation(null); }
+        throw error;
+      }
+    }
+    async function checkPending() {
+      const outcome = await api({ action: 'operationStatus', operationId: unknownOperation });
+      if (!outcome) {
+        setMessage(t('CRM 暂未确认此操作。再次保存相同的内容将使用原操作 ID。'));
+        return;
+      }
+      pendingWrite.current = null;
+      setUnknownOperation(null);
+      await refresh();
+      setMessage(t('CRM 已确认上一次操作，请核对刷新后的记录。'));
+    }
+    function valueAt(row, path) {
+      return path.split('.').reduce((node, field) => node?.[field], row);
+    }
+    function mergeRecord(draft, latest, base, fields, choices, prefix = '') {
+      return Object.fromEntries(Object.entries(draft).map(([key, value]) => {
+        const path = prefix + key;
+        const remote = latest?.[key];
+        const original = base?.[key];
+        if (isRecord(value) && isRecord(remote)) {
+          return [key, { ...remote, ...mergeRecord(value, remote, original, fields, choices, path + '.') }];
+        }
+        if (fields.includes(path) && !choices[path]) return [key, remote];
+        return [key, base && JSON.stringify(value) === JSON.stringify(original) ? remote : value];
+      }));
+    }
+    function recordBase(input, kind) {
+      if (!input.id || !connection.enabled) return null;
+      const key = kind + ':' + input.id;
+      return (input.action === 'delete' || input.action === 'containerDelete' ? null : editBases.current[key])
+        ?? { row: db[kind]?.find(row => row.id === input.id), revision: db.revision };
+    }
+    async function mutate(input, base = recordBase(input, input.kind)) {
+      const next = await submit(input, base);
+      receive(next);
+      setSelected([]);
+      setSelectedHistory([]);
+      setMessage(t('已保存。'));
+      return next;
+    }
     const button = (text, onClick, extra = {}) => h('button', { type: 'button', disabled: busy, onClick, ...extra }, t(text));
     const note = text => h('p', { className: 'qw-note' }, text);
-    const costingOption = () => h('label', { className: 'qw-check qw-export-option', title: t('同时导出内部成本页') }, h('input', { type: 'checkbox', checked: includeCosting, 'aria-label': t('包含成本数据'), onChange: e => setIncludeCosting(e.target.checked) }), t('包含成本数据'));
+    const costingOption = () => connection.canCost !== false && h('label', { className: 'qw-check qw-export-option', title: t('同时导出内部成本页') }, h('input', { type: 'checkbox', checked: includeCosting, 'aria-label': t('包含成本数据'), onChange: e => setIncludeCosting(e.target.checked) }), t('包含成本数据'));
     const card = (title, ...children) => h('section', { className: 'qw-card' }, h('div', { className: 'qw-card-head' }, h('h2', null, t(title))), ...children);
     // 文本字段的中文校验：工厂名称例外，明细/质量等长文本例外。
     const invalidText = (defs, value) => defs.filter(([id,, type]) => type === 'text' && id !== 'factory' && id !== 'details' && id !== 'quality' && hasChinese(value?.[id]));
@@ -605,13 +742,13 @@ function createUI(React, ctx, t, css) {
       return matchFactory(row.values, row.mode);
     }
     function historyValues(row) {
-      const values = { ...row.values, rebate: row.values.rebate ?? (row.mode === 'rmb' ? row.values.tax : row.mode === 'own' ? 0 : null), seaMax: row.values.seaMax ?? row.values.sea };
+      const values = { ...row.values, ...row.compatibilityValues, rebate: row.values.rebate ?? (row.mode === 'rmb' ? row.values.tax : row.mode === 'own' ? 0 : null), seaMax: row.values.seaMax ?? row.values.sea };
       if (row.mode === 'own') values.receive = row.values.seaMax == null ? row.values.fx ?? row.values.receive : row.values.receive ?? row.values.fx;
       return values;
     }
     const credit = lookupCreditRate(v.quoteCountry, v.creditMonths, v.creditPayment);
     const ready = validateCalculation(v, mode);
-    const currentFactory = mode === 'own' ? null : activeSource || matchFactory(v, mode);
+    const currentFactory = mode === 'own' ? null : activeSource || (historySource && factoryForHistory(db?.history.find(row => row.id === historySource))) || matchFactory(v, mode);
     const etdInvalid = !englishText(v.etd);
     const canExport = ready && Boolean(v.product?.trim()) && (mode === 'own' || Boolean(currentFactory)) && !etdInvalid;
     const result = ready ? calculate(v, mode) : null;
@@ -673,6 +810,7 @@ function createUI(React, ctx, t, css) {
       return parts;
     }
     function openHistory(row, values, editingOriginal) {
+      if (editingOriginal) remember('history', row);
       focusCopiedDraft.current = !editingOriginal;
       const monthsManual = values.months != null && Number.isFinite(values.creditMonths) && values.months !== values.creditMonths;
       start(row.mode, values, monthsManual);
@@ -699,7 +837,7 @@ function createUI(React, ctx, t, css) {
     }
     async function saveHistory(overwrite) {
       assertTextClean(basic, v);
-      const record = { mode, values: v, factoryId: currentFactory?.id ?? null };
+      const record = { mode, values: v, factoryId: currentFactory?.id ?? null, ...(connection.enabled && historySource ? { factoryHistoryId: historySource } : {}) };
       if (overwrite && historySource) {
         await mutate({ action: 'update', kind: 'history', id: historySource, record });
         clearCalc();
@@ -727,9 +865,9 @@ function createUI(React, ctx, t, css) {
     }
     async function exportQuotation() {
       assertTextClean(basic, v);
-      const sourceFactory = mode === 'own' ? null : activeSource || matchFactory(v, mode);
+      const sourceFactory = currentFactory;
       if (mode !== 'own' && !sourceFactory) throw Error('请先在 01 选择对应工厂报价');
-      const file = await api({ action: 'quotation', includeCosting, items: [{ mode, values: v, ...(sourceFactory ? { factoryId: sourceFactory.id, factory: sourceFactory } : {}) }] });
+      const file = await api({ action: 'quotation', includeCosting, items: [{ mode, values: v, ...(sourceFactory ? { factoryId: sourceFactory.id, factory: sourceFactory, snapshotHistoryId: historySource } : {}) }] });
       downloadQuotation(file);
     }
     async function exportSelectedHistory() {
@@ -737,15 +875,46 @@ function createUI(React, ctx, t, css) {
       if (!rows.length) throw Error('请先勾选要合并的核算记录');
       const items = rows.map(row => {
         const factory = factoryForHistory(row);
-        return { mode: row.mode, values: historyValues(row), ...(factory ? { factory, ...(factory.id ? { factoryId: factory.id } : {}) } : {}) };
+        return { mode: row.mode, values: historyValues(row), ...(connection.enabled ? { historyId: row.id } : {}), ...(factory ? { factory, ...(factory.id ? { factoryId: factory.id } : {}) } : {}) };
       });
       if (items.some(item => !englishText(item.values.etd))) throw Error('ETD 只能输入英文字符、数字和标点。');
       const file = await api({ action: 'quotation', includeCosting, items });
       downloadQuotation(file);
     }
+    async function prepareImport(data) {
+      if (connection.enabled) {
+        setImportReport(await api({ action: 'importPreflight', data }));
+      } else {
+        validateDatabase(data);
+        if (window.confirm(t('导入将替换全部记录，请确认已备份。'))) await mutate({ action: 'import', data });
+      }
+    }
     async function importBackup(e) {
       const file = e.target.files[0]; e.target.value = ''; if (!file) return;
-      await run(async () => { if (file.size > 10_000_000) throw Error(t('备份超过 10 MB')); const data = JSON.parse(await file.text()); validateDatabase(data); if (window.confirm(t('导入将替换全部记录，请确认已备份。'))) await mutate({ action: 'import', data }); });
+      await run(async () => {
+        if (file.size > 10_000_000) throw Error(t('备份超过 10 MB'));
+        await prepareImport(JSON.parse(await file.text()));
+      });
+    }
+    function changeBatch(report) {
+      return run(async () => {
+        if (!window.confirm(t('发布后将替换当前数据集，请核对目标、记录数量和替换范围。'))) return;
+        const next = await submit({ action: 'import', batchId: report.batchId, confirm: true }, { revision: report.revision });
+        receive(next);
+        setImportReport(null);
+        setMessage(t('备份已发布到 EspoCRM。'));
+      });
+    }
+    function importDetails(report) {
+      return h('section', { className: 'qw-card', 'aria-label': t('备份预检') },
+        h('h3', null, `${t('备份预检')} · ${report.dataset}`),
+        note(`批次 ${report.batchId} · 数据集版本 ${report.revision}`),
+        h('ul', null, Object.entries(report.counts).map(([kind, stats]) => h('li', { key: kind },
+          `${kind}：读取 ${stats.read}，可导入 ${stats.ready}，待修复 ${stats.repair}，冲突 ${stats.conflicts}，将替换 ${report.replacing[kind]} 条`))),
+        report.errors.map((row, index) => h('p', { key: 'error-' + index, className: 'qw-error' }, `${row.kind} #${row.row} · ${row.message}`)),
+        report.warnings.map((row, index) => h('p', { key: 'warn-' + index, className: 'qw-note' }, `${row.kind} ${row.id} · ${row.field || row.reference || ''} · ${row.message}`)),
+        button('确认替换数据集', () => changeBatch(report), { disabled: busy || !report.ready || db?.revision !== report.revision }),
+        button('关闭预检', () => setImportReport(null)));
     }
     function factoryRow(row) {
       return h('article', { key: row.id, className: 'qw-item' },
@@ -776,9 +945,12 @@ function createUI(React, ctx, t, css) {
           h('p', { className: 'qw-item-meta' }, `目的地：${route.destination || '—'}`),
           h('p', { className: 'qw-item-meta' }, `${scope} · 有效期 ${row.valid || '—'}`),
           h('p', { className: 'qw-item-meta' }, `USD ${fmt(row.sea)} / RMB ${fmt(row.local)}`)),
-        h('div', { className: 'qw-item-actions' }, button('删除', () => remove('freights', row))));
+        h('div', { className: 'qw-item-actions' },
+          connection.enabled && button('编辑', () => { remember('freights', row); setFreightEditing(row.id); setFreight({ ...emptyForm(freightFields), ...row }); }),
+          button('删除', () => remove('freights', row))));
     }
     function historyRow(row) {
+      if (row.restricted) return h('article', { key: row.id, className: 'qw-item' }, row.name || t('受权限限制的记录'));
       // 旧数据可能只有 values、没有 result，这里按 values 现算，避免渲染崩溃。
       const values = historyValues(row);
       const computed = row.result || calculate(values, row.mode);
@@ -841,6 +1013,7 @@ function createUI(React, ctx, t, css) {
     }
     function editProduct(row) {
       const own = row.id ? db.products.find(item => item.id === row.id) : null;
+      if (own) remember('products', own);
       setProductEditing({ id: own?.id ?? null, cas: normalizeCas(own?.cas ?? row.cas), derived: !own });
       setProduct({ name: own?.name ?? row.name, cas: own?.cas ?? row.cas, hazard: own?.hazard ?? row.hazard ?? '', tax: own && Number.isFinite(own.tax) ? own.tax : null, rebate: own && Number.isFinite(own.rebate) ? own.rebate : null });
       setMessage('');
@@ -895,18 +1068,21 @@ function createUI(React, ctx, t, css) {
               row.manualIndex !== undefined && button('删除', () => remove('products', row))))), !rows.length && note('没有符合条件的产品。'))));
     }
     function pageFreight() {
-      const avg = averageFreights(selected.map(id => db.freights.find(r => r.id === id)).filter(Boolean));
+      const avg = averageFreights(selected.map(id => db.freights.find(r => r.id === id)).filter(Boolean), connection.enabled ? businessDateString() : undefined);
       const isLcl = freight.transportMode === '海运拼箱';
       return h('div', { className: 'qw-body qw-single' },
         h('div', { className: 'qw-columns' },
-          card('新增货代报价',
+          card(freightEditing ? '编辑货代报价' : '新增货代报价',
             h(Fields, { defs: ordered(freightFields, freightOrder), value: freight, onChange: changeFreight, hidden: hiddenFreightFields(freight), className: 'qw-freight-form' }),
             note(isLcl ? '拼箱询价单位默认按重量；如为抛货，请选择「是」并填写体积（CBM）。' : '整柜只需选择柜型；拼箱 / 空运需填写询价数量和单位。'),
-            h('div', { className: 'qw-form-foot' }, button('保存货代报价', () => run(async () => { assertTextClean(freightFields, freight); await mutate({ action: 'add', kind: 'freights', record: freightRecord(freight) }); setFreight(emptyForm(freightFields)); }), { className: 'qw-primary' }))),
+            h('div', { className: 'qw-form-foot' }, button('保存货代报价', () => run(async () => { assertTextClean(freightFields, freight); await mutate({ action: freightEditing ? 'update' : 'add', kind: 'freights', ...(freightEditing ? { id: freightEditing } : {}), record: freightRecord(freight) });
+            setFreightEditing(null); setFreight(emptyForm(freightFields)); }), { className: 'qw-primary' }),
+              freightEditing && button('取消编辑', () => { setFreightEditing(null); setFreight(emptyForm(freightFields)); }))),
           card('货代报价比较',
             note(`已选 ${selected.length} 家 · 请选择同起运地、同目的地、同运输方式、同柜型或同询价数量（抛货含体积），且有效期内的报价。`),
             selected.length > 0 && !avg && note('已选报价存在口径不一致、过期或数据不完整，无法计算均值。'),
             avg && metric('国际运费 / 国内费用均值', `USD ${fmt(avg.sea)} / RMB ${fmt(avg.local)}`),
+            avg && metric('国际运费范围 USD', range(avg.seaMin, avg.seaMax)),
             db.freights.map(freightRow),
             !db.freights.length && note('暂无货代报价'),
             h('div', { className: 'qw-form-foot' }, button('带入核算', () => {
@@ -919,8 +1095,8 @@ function createUI(React, ctx, t, css) {
       const filtering = Boolean(historyFilter.cas.trim() || historyFilter.customer.trim());
       const rows = db.history.filter(row => historyMatches(row, historyFilter));
       const selectedRows = db.history.filter(row => selectedHistory.includes(row.id));
-      const customers = [...new Set(selectedRows.map(row => String(row.values.customer || '').trim()).filter(Boolean))];
-      const sameCustomer = selectedRows.length > 0 && customers.length === 1 && selectedRows.every(row => String(row.values.customer || '').trim());
+      const customers = [...new Set(selectedRows.map(row => String(row.values?.customer || '').trim().toLowerCase()).filter(Boolean))];
+      const sameCustomer = selectedRows.length > 0 && customers.length === 1 && selectedRows.every(row => String(row.values?.customer || '').trim());
       const missingFactories = selectedRows.filter(row => row.mode !== 'own' && !factoryForHistory(row));
       const canMerge = selectedRows.length > 0 && sameCustomer && missingFactories.length === 0;
       const mergeHint = !selectedRows.length
@@ -929,7 +1105,7 @@ function createUI(React, ctx, t, css) {
           ? '只能合并同一客户的记录；请检查所选记录的客户名称。'
           : missingFactories.length
             ? `以下记录缺少对应工厂报价：${missingFactories.map(row => row.values.product).join('、')}`
-            : `已选 ${selectedRows.length} 条 · ${customers[0]} · 将合并为一张报价单。`;
+            : `已选 ${selectedRows.length} 条 · ${String(selectedRows[0].values.customer).trim()} · 将合并为一张报价单。`;
       return h('div', { className: 'qw-body qw-single' },
         card('核算记录',
           h('div', { className: 'qw-filters' },
@@ -937,7 +1113,7 @@ function createUI(React, ctx, t, css) {
             h('label', { className: 'qw-filter' }, h('span', null, t('客户名称关键词')), h('input', { type: 'search', value: historyFilter.customer, onChange: e => setHistoryFilter(old => ({ ...old, customer: e.target.value })), placeholder: t('如 STIM'), 'aria-label': t('按客户名称筛选核算记录') })),
             filtering && button('清除筛选', () => setHistoryFilter({ cas: '', customer: '' }))),
           h('div', { className: 'qw-history-actions' },
-            button('全选当前结果', () => setSelectedHistory(rows.map(row => row.id)), { disabled: busy || !rows.length }),
+            button('全选当前结果', () => setSelectedHistory(rows.filter(row => !row.restricted).map(row => row.id)), { disabled: busy || !rows.length }),
             selectedHistory.length > 0 && button('清除选择', () => setSelectedHistory([])),
             costingOption(),
             button('合并输出报价单', () => run(exportSelectedHistory), { className: 'qw-primary', disabled: busy || !canMerge })),
@@ -991,12 +1167,12 @@ function createUI(React, ctx, t, css) {
         if (item.mode === mode) return item;
         const defaultsForMode = blankCalc(mode);
         const values = { ...item.values, buy: null, fx: defaultsForMode.fx, receive: item.values.receive ?? defaultsForMode.receive };
-        return { ...item, mode, values, actualCost: null, factory: undefined };
+        return { ...item, mode, values, actualCost: null, factory: undefined, factoryHistoryId: undefined };
       });
     }
     function resetContainerProductCosts(item) {
       return {
-        ...item, factory: undefined, gross: null, volume: null, share: null,
+        ...item, factory: undefined, factoryHistoryId: undefined, gross: null, volume: null, share: null,
         directSea: null, directLocal: null, directNote: '', actualCost: null,
         values: { ...item.values, buy: null, qty: null, sell: null, tax: defaults.tax, rebate: defaults.rebate },
       };
@@ -1048,7 +1224,7 @@ function createUI(React, ctx, t, css) {
             tax: Number.isFinite(factory.tax) ? factory.tax : defaults.tax,
             rebate: Number.isFinite(factory.rebate) ? factory.rebate : null,
           };
-          return { ...previous, mode, values, factory, actualCost: null };
+          return { ...previous, mode, values, factory, factoryHistoryId: undefined, actualCost: null };
         });
       }
       if (source === 'history') {
@@ -1060,7 +1236,7 @@ function createUI(React, ctx, t, css) {
           const items = form.items.map(item => {
             if (item.draftKey !== key) return item;
             const previous = newContainerIdentity(item.values, values.cas, values.product) ? resetContainerProductCosts(item) : item;
-            return { ...containerItem({ ...previous, mode: row.mode, values, factory, actualCost: null, monthsManual: Number.isFinite(values.months) }), draftKey: key };
+            return { ...containerItem({ ...previous, mode: row.mode, values, factory, factoryHistoryId: row.id, actualCost: null, monthsManual: Number.isFinite(values.months) }), draftKey: key };
           });
           return { ...form, ...common, items };
         });
@@ -1072,6 +1248,7 @@ function createUI(React, ctx, t, css) {
         return;
       }
       if (containerState.dirty && !window.confirm(t('当前同柜草稿有未保存的修改。放弃修改并继续？'))) return;
+      if (!duplicate && row?.id) remember('containers', row);
       focusContainer.current = true;
       setContainerState(containerDraft(sample ? containerSample : row?.container, duplicate ? null : row?.id, duplicate || sample));
       setError('');
@@ -1080,17 +1257,26 @@ function createUI(React, ctx, t, css) {
     async function saveContainer(container, id) {
       const savedForm = containerState.form;
       const previousIds = new Set(db.containers?.map(row => row.id));
-      const next = await api({ action: 'containerSave', container, revision: db.revision, ...(id ? { id } : {}) });
-      setDb(next);
-      const savedId = id ?? next.containers?.find(row => !previousIds.has(row.id))?.id;
-      if (savedId) setContainerState(old => ({ ...old, id: savedId, dirty: old.form !== savedForm }));
+      const input = { action: 'containerSave', container, ...(id ? { id } : {}) };
+      const next = await submit(input, recordBase(input, 'containers'));
+      receive(next);
+      const savedId = id ?? next.saved?.id ?? next.containers?.find(row => !previousIds.has(row.id))?.id;
+      if (savedId) {
+        const saved = next.containers?.find(row => row.id === savedId);
+        if (saved && connection.enabled) editBases.current['containers:' + savedId] = { row: saved, revision: next.revision };
+        setContainerState(old => ({
+          ...old, id: savedId, dirty: old.form !== savedForm,
+          form: saved?.container && old.form === savedForm ? containerDraft(saved.container, savedId).form : old.form,
+        }));
+      }
       setMessage(t(id ? '已更新同柜方案。' : '已保存同柜方案。'));
     }
     function deleteContainer(row) {
       if (!window.confirm(t('删除这条同柜方案？'))) return;
       run(async () => {
-        const next = await api({ action: 'containerDelete', id: row.id, revision: db.revision });
-        setDb(next);
+        const input = { action: 'containerDelete', id: row.id };
+        const next = await submit(input, recordBase(input, 'containers'));
+        receive(next);
         setContainerState(old => old.id === row.id ? { ...old, id: null } : old);
         setMessage(t('已删除同柜方案。'));
       });
@@ -1167,7 +1353,7 @@ function createUI(React, ctx, t, css) {
     function pageContainer() {
       const { form } = containerState;
       const container = containerPayload(form);
-      const plans = db?.containers ?? [];
+      const plans = (db?.containers ?? []).filter(row => !row.restricted);
       const id = !db || plans.some(row => row.id === containerState.id) ? containerState.id : null;
       const factories = db?.factories.filter(usableFactory) ?? [];
       const history = db?.history.filter(row => calcModes.includes(row.mode)) ?? [];
@@ -1338,14 +1524,159 @@ function createUI(React, ctx, t, css) {
             h('button', { type: 'button', title: t('缩小（Ctrl + -）'), 'aria-label': t('缩小'), disabled: zoom === zoomSteps[0], onClick: () => setZoom(current => stepZoom(current, -1)) }, 'A−'),
             h('button', { type: 'button', className: 'qw-zoom-value', title: t('恢复默认大小（Ctrl + 0）'), onClick: () => setZoom(1) }, `${Math.round(zoom * 100)}%`),
             h('button', { type: 'button', title: t('放大（Ctrl + =）'), 'aria-label': t('放大'), disabled: zoom === zoomSteps[zoomSteps.length - 1], onClick: () => setZoom(current => stepZoom(current, 1)) }, 'A+')),
-          button('刷新记录', () => run(async () => { setDb(await api({ action: 'list' })); setSelected([]); })),
+          button('刷新记录', () => run(() => refresh())),
           button('导出备份', () => run(exportBackup), { disabled: busy || !db }),
-          button('导入备份', () => fileInput.current.click(), { disabled: busy || !db }),
+          button('导入备份', () => fileInput.current.click(), { disabled: busy || !db || (connection.enabled && !connection.canManageBackups) }),
+          connection.canManageBackups && button('迁移本机记录', () => run(async () => prepareImport(await api({ action: 'localBackup' }))), { disabled: busy || !db }),
           h('input', { ref: fileInput, hidden: true, type: 'file', accept: '.json,application/json', onChange: importBackup }))),
       h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
+      connection.enabled && h('p', { className: 'qw-foot-note', role: 'status' },
+        connection.stale ? `EspoCRM 读取失败，显示最近缓存（${timestamp(connection.lastSuccess)}）。${connection.error || ''}`
+          : connection.scope ? `EspoCRM · ${connection.dataset}${connection.frozen ? ' · 已冻结写入' : ''}${connection.lastSuccess ? ' · 刷新于 ' + timestamp(connection.lastSuccess) : ''}`
+          : connection.error || t('正在连接 EspoCRM…')),
+      unknownOperation && h('div', { className: 'qw-alerts' },
+        note(`待确认操作 ${unknownOperation}`), button('查询提交状态', () => run(checkPending))),
+      importReport && importDetails(importReport),
+      conflict && h('section', { className: 'qw-card', 'aria-label': t('处理记录冲突') },
+        h('h3', null, t('处理记录冲突')),
+        conflict.latest ? h('div', null,
+          (conflict.conflictFields ?? []).map(field => h('label', { key: field, className: 'qw-check' },
+            h('input', { type: 'checkbox', checked: Boolean(conflictChoices[field]), onChange: e => setConflictChoices(old => ({ ...old, [field]: e.target.checked })) }),
+            `${field} · 远端 ${JSON.stringify(valueAt(conflict.latest, field))} · 草稿 ${JSON.stringify(valueAt(conflict.draft, field))}`)),
+          button('确认合并', () => run(async () => {
+            const kind = conflict.input.kind || 'containers';
+            const base = { row: conflict.latest, revision: conflict.revision };
+            const record = conflict.draft && mergeRecord(conflict.draft, conflict.latest, conflict.base, conflict.conflictFields, conflictChoices);
+            if (conflict.input.action === 'containerSave') {
+              const next = await submit({ ...conflict.input, container: record?.container ?? conflict.latest.container }, base);
+              receive(next);
+              const saved = next.containers?.find(row => row.id === next.saved?.id);
+              if (saved) {
+                editBases.current['containers:' + saved.id] = { row: saved, revision: next.revision };
+                setContainerState(containerDraft(saved.container, saved.id));
+              }
+            } else if (conflict.input.action !== 'delete' && conflict.input.action !== 'containerDelete') {
+              if (record?.values === undefined && conflict.latest.values) record.values = conflict.latest.values;
+              await mutate({ ...conflict.input, record }, base);
+              if (kind === 'factories') resetFactory();
+              if (kind === 'history') clearCalc();
+              if (kind === 'products') setProductEditing(null);
+              if (kind === 'freights') setFreightEditing(null);
+            } else {
+              await mutate(conflict.input, base);
+            }
+          }), { disabled: busy || !conflict.draft })) : h('div', null,
+          note('记录已删除或移出权限范围，当前草稿可另存。'),
+          conflict.deleted && button('恢复已删除记录', () => run(async () => {
+            if (!window.confirm(t('恢复远端删除的记录并保留当前草稿？'))) return;
+            const kind = conflict.input.kind || 'containers';
+            const next = await submit({ action: 'restore', kind, id: conflict.deleted.id }, { row: conflict.deleted, revision: conflict.revision });
+            receive(next);
+            const row = next[kind]?.find(item => item.id === conflict.deleted.id);
+            if (row) editBases.current[kind + ':' + row.id] = { row, revision: next.revision };
+            setMessage(t('记录已恢复，当前草稿仍可继续编辑。'));
+          }))),
+        button('保留草稿并关闭', () => setConflict(null))),
       (error || message) && h('div', { className: 'qw-alerts' }, error && h('p', { className: 'qw-error', role: 'alert' }, error), message && h('p', { className: 'qw-status', role: 'status' }, message)),
       body,
-      h('p', { className: 'qw-foot-note' }, t('记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。'))));
+      h('p', { className: 'qw-foot-note' }, t(connection.enabled ? '未保存的草稿在离开工作台后保留 5 分钟。' : '记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。'))));
+  }
+  function CrmSettings() {
+    const [state, setState] = useState(null);
+    const [url, setUrl] = useState(''), [dataset, setDataset] = useState('default'), [apiKey, setKey] = useState('');
+    const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
+    const [verified, setVerified] = useState(null), [batches, setBatches] = useState(null);
+    const restoreFile = useRef(null);
+    useEffect(() => {
+      const controller = new AbortController();
+      api({ action: 'crmState', probe: true }, controller.signal).then(current => {
+        setState(current);
+        setUrl(current.url || '');
+        setDataset(current.dataset || 'default');
+      }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
+      return () => controller.abort();
+    }, []);
+    async function run(action) {
+      setBusy(true); setMessage(''); setError('');
+      try { await action(); }
+      catch (e) { setError(e.message); }
+      finally { setBusy(false); }
+    }
+    function configure(save) {
+      return run(async () => {
+        const next = await api({ action: save ? 'crmSave' : 'crmTest', url, dataset, apiKey });
+        setVerified(next);
+        if (save) {
+          setKey('');
+          setState(next);
+          setBatches(null);
+          connectionListeners.forEach(listener => listener(next));
+          setMessage(t('已连接，工作台业务保存将直接提交 EspoCRM。现有本机数据可从工作台迁移。'));
+        } else {
+          setMessage(t('连接、身份和实体字段校验通过。'));
+        }
+      });
+    }
+    async function downloadBackup(action, filename) {
+      const data = await api({ action });
+      const blob = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = blob; a.download = filename; a.click();
+      setTimeout(() => URL.revokeObjectURL(blob), 1000);
+      return data;
+    }
+    function restoreLocal(event) {
+      const file = event.target.files[0]; event.target.value = '';
+      if (!file || !window.confirm(t('将所选备份恢复至本机，并将当前工作台切回本机存储。继续？'))) return;
+      return run(async () => {
+        if (file.size > 10_000_000) throw Error(t('备份超过 10 MB'));
+        const next = await api({ action: 'crmDisconnect', confirm: true, data: JSON.parse(await file.text()) });
+        setState(next);
+        setBatches(null);
+        connectionListeners.forEach(listener => listener(next));
+        setMessage(t('已切回本机数据。'));
+      });
+    }
+    return h('section', { className: 'qw-settings-inner' },
+      h('h2', null, 'EspoCRM'),
+      state?.enabled && h('p', { className: 'qw-note' }, state.error || `EspoCRM · ${state.dataset}${state.frozen ? ' · 已冻结写入' : ''}`),
+      h('label', { className: 'qw-settings-field' }, h('span', null, t('HTTPS 站点')),
+        h('input', { type: 'url', value: url, onChange: e => { setUrl(e.target.value); setVerified(null); } })),
+      h('label', { className: 'qw-settings-field' }, h('span', null, t('业务数据集')),
+        h('input', { value: dataset, onChange: e => { setDataset(e.target.value); setVerified(null); } })),
+      h('label', { className: 'qw-settings-field' }, h('span', null, 'API Key'),
+        h('input', { type: 'password', autoComplete: 'new-password', value: apiKey, onChange: e => { setKey(e.target.value); setVerified(null); }, placeholder: t('留空使用已保存的密钥') })),
+      h('div', { className: 'qw-settings-actions' },
+        h('button', { type: 'button', disabled: busy || !url.trim(), onClick: () => configure(false) }, t('测试连接')),
+        h('button', { type: 'button', disabled: busy || !verified, onClick: () => configure(true) }, t('保存并启用'))),
+      verified?.mapping && h('ul', null, Object.keys(entityLabels).filter(kind => verified.mapping[kind]).map(kind => {
+        const access = verified.permissions[kind];
+        return h('li', { key: kind }, `${t(entityLabels[kind])} · ${t('读取')} ${access.read ? '✓' : '—'} · ${t('新增')} ${access.create ? '✓' : '—'} · ${t('修改')} ${access.edit ? '✓' : '—'} · ${t('删除')} ${access.delete ? '✓' : '—'}`);
+      })),
+      state?.enabled && h('div', { className: 'qw-settings-actions' },
+        state.canManageBackups && h('button', { type: 'button', disabled: busy, onClick: () => run(() => downloadBackup('localBackup', '报价工作台本机备份.json')) }, t('下载切换前的本机备份')),
+        state.canManageBackups && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => setBatches(await api({ action: 'backupBatches' }))) }, t('查看导入与回滚批次')),
+        state.canManageBackups && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => {
+          const frozen = !state.frozen;
+          if (!window.confirm(t(frozen ? '暂停此数据集的业务写入？' : '恢复此数据集的业务写入？'))) return;
+          const next = await api({ action: 'backupFreeze', frozen, confirm: true, operationId: globalThis.crypto.randomUUID() });
+          setState(next);
+          connectionListeners.forEach(listener => listener(next));
+        }) }, t(state.frozen ? '解除写入冻结' : '冻结 CRM 写入')),
+        state.canManageBackups && state.frozen && h('button', { type: 'button', disabled: busy, onClick: () => run(() => downloadBackup('export', '报价工作台CRM冻结备份.json')) }, t('下载 CRM 冻结备份')),
+        state.canManageBackups && h('button', { type: 'button', disabled: busy || !state.frozen, onClick: () => restoreFile.current.click() }, t('从备份切回本机')),
+        h('input', { ref: restoreFile, type: 'file', accept: '.json,application/json', hidden: true, onChange: restoreLocal })),
+      batches && h('ul', null, batches.map(batch => h('li', { key: batch.id },
+        `${batch.id} · ${batch.actorId} · ${batch.publishedAt || batch.createdAt} · ${batch.publishedRevision ?? t('待发布')}`,
+        batch.publishedRevision != null && h('button', { type: 'button', disabled: busy, onClick: () => run(async () => {
+          const backup = await downloadBackup('export', '报价工作台回滚前备份.json');
+          if (!window.confirm(t('请核对已下载的回滚前备份。确认恢复此批次发布前的数据集？'))) return;
+          await api({ action: 'backupRollback', batchId: batch.id, confirm: true, revision: backup.revision, operationId: globalThis.crypto.randomUUID() });
+          setBatches(await api({ action: 'backupBatches' }));
+          setMessage(t('数据集已回滚。'));
+        }) }, t('回滚到发布前'))))),
+      error && h('p', { className: 'qw-settings-error', role: 'alert' }, error),
+      message && h('p', { className: 'qw-settings-status', role: 'status' }, message));
   }
   function Settings() {
     useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
@@ -1391,7 +1722,7 @@ function createUI(React, ctx, t, css) {
         status && h('p', { className: 'qw-settings-status', role: 'status' }, status),
         !state && !error && h('p', { className: 'qw-note' }, t('正在读取可用模型…')),
         state && h('p', { className: 'qw-note' }, state.effective ? `${t('当前生效')}：${state.effective.label}` : t('当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。')),
-        state && !providers.length && h('p', { className: 'qw-note' }, t('没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。'))));
+        state && !providers.length && h('p', { className: 'qw-note' }, t('没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。'))), h(CrmSettings));
   }
   return { App, Icon, Settings };
 }

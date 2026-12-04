@@ -1,10 +1,15 @@
 import { z } from 'zod';
 import schema from '@deepseek-ai/schemastery';
 import { QuoteWorkbench } from './service.js';
+import { EspoStorage } from './espocrm.js';
 
-export const inject = ['storageDomain', 'connection', 'tools', 'llm'];
+export const inject = ['storageDomain', 'connection', 'tools', 'llm', 'credentials'];
 
-export const Config = schema.object({});
+export const Config = schema.object({
+    crmEnabled: schema.boolean().default(false).volatile(),
+    crmUrl: schema.string().default('').volatile(),
+    crmDataset: schema.string().default('default').volatile(),
+});
 
 export async function apply(ctx, config) {
   // 仅校验存储的“形状”（顶层字段与类型），不在此处对每条业务记录做严格校验。
@@ -48,7 +53,8 @@ export async function apply(ctx, config) {
     set: value => persist(() => value),
     setContainers: (containers, revision) => persist(current => ({ ...current, containers, revision })),
   };
-  const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection);
+  const crm = new EspoStorage(ctx, config);
+  const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection, crm);
 
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
   // Exact route on the shared, authenticated /api channel used by the Web GUI.
@@ -62,26 +68,68 @@ export async function apply(ctx, config) {
         try { input = JSON.parse(text); }
         catch { return json({ error: '请求内容不是有效 JSON' }, 400); }
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]);
+        if (input?.action === 'crmState') {
+          if (input.probe && crm.configured()) {
+            try { await crm.withConnection(async () => null, signal); } catch { /* 状态包含脱敏后的连接错误。 */ }
+          }
+          return json({ value: crm.state() });
+        }
+        if (['crmTest', 'crmSave'].includes(input?.action)) {
+          return json({ value: await service.enqueueWrite(() => crm.configure(input, signal)) });
+        }
+        if (input?.action === 'localBackup') {
+          if (crm.configured()) {
+            await crm.withConnection(async (_call, status) => {
+              if (!status.canManageBackups) throw Error('当前 CRM 身份无权读取切换前的本机备份。');
+            }, signal);
+          }
+          return json({ value: service.localBackup() });
+        }
+        if (input?.action === 'crmDisconnect') {
+          return json({ value: await service.enqueueWrite(async () => {
+            if (input.confirm !== true || !input.data) throw Error('请提供已核对的回滚备份并确认。');
+            await crm.withConnection(async (_call, status) => {
+              if (!status.canManageBackups) throw Error('当前 CRM 身份无权执行回滚。');
+              if (!status.frozen || input.data.revision !== status.revision) throw Error('请先冻结 CRM 写入，再导出当前版本的备份并核对。');
+            }, signal);
+            const previous = storage.get();
+            await service.restoreLocal(input.data);
+            try {
+              return await crm.disconnect(input);
+            } catch (error) {
+              await storage.set(previous);
+              throw error;
+            }
+          }) });
+        }
         return json({ value: await service.execute(input, signal) });
-      } catch (error) { return json({ error: error?.message || '操作失败' }, 400); }
+      } catch (error) {
+        return json({ error: error?.message || '操作失败', conflict: error?.conflict, operationId: error?.operationId },
+          error?.status >= 400 && error?.status <= 599 ? error.status : 400);
+      }
     },
   }));
   ctx.effect(() => ctx.tools.register({
     name: 'quote_workbench',
-    description: '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。import 替换全部记录。写入前先读取记录，取得 revision。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。',
+    description: '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。CRM 的全量替换先运行 importPreflight，确认批次后再执行 import。写入前先读取记录，使用 revision 和 recordVersion，未知提交使用 operationStatus 查询 operationId。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','containerCalculate','containerSave','containerDelete','containerQuotation','add','update','delete','import'] },
-        kind: { type: 'string', enum: ['factories','freights','history','products'], description: 'add/delete 的记录类型；update 支持 factories、products 和 history。' },
+        action: { type: 'string', enum: ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','containerCalculate','containerSave','containerDelete','containerQuotation','add','update','delete','restore','import','importPreflight','backupBatches','backupRollback','backupFreeze','operationStatus'] },
+        kind: { type: 'string', enum: ['factories','freights','history','products','containers'], description: 'add/delete 的记录类型；update 支持 factories、freights、products 和 history。' },
         revision: { type: 'integer', description: '写入业务记录、同柜方案或解析设置时必填，使用最新 list 返回的 revision。' },
+        recordVersion: { type: 'integer', description: '打开 CRM 记录时读取的版本，用于覆盖、删除或恢复。' },
+        operationId: { type: 'string', description: 'CRM 写入的稳定幂等 ID，重试同一个动作须保留。operationStatus 也使用此 ID。' },
+        batchId: { type: 'string', description: 'importPreflight 返回的批次，供 import 或 backupRollback 使用。' },
+        frozen: { type: 'boolean', description: 'backupFreeze 使用，true 冻结，false 解冻。' },
+        confirm: { type: 'boolean', description: '核对替换数据集后明确确认发布或回滚。' },
         id: { type: 'string', description: 'update/delete/containerDelete 的记录 id；containerSave 提供 id 时更新原方案。' },
         record: { type: 'object', additionalProperties: true, description: 'add/update 的记录；字段见 schema。products 传 name 和 cas，可选 hazard（货物危险性）、tax、rebate；product update 保留 id。history update 传 mode 和 values，服务端重算结果并保留原记录 id 和日期。工厂 update 保留 id 和 createdAt。货代报价传 agent、origin、destination、transportMode、valid、sea、local；整柜再传 containerType，拼箱/空运再传 quantity 和 quantityUnit；拼箱可选传 bulky（是/否），bulky 为「是」时须传 volume（CBM）。history 传 mode 和 values，结果由服务计算；customerTerm 为对客条款，旧 term 不作为对客条款。' },
         override: { type: 'boolean', description: 'products add 时，若该 CAS 已由报价或核算派生，可传 true 保存手工目录覆盖。' },
         data: { type: 'object', additionalProperties: true, description: 'import 的完整备份，包含 factories、freights、history、products、containers 数组；旧备份缺少 products 或 containers 时默认为空；旧货代报价的 route/basis 仍可导入；替换现有记录。' },
         mode: { type: 'string', enum: ['rmb','usd','own'], description: 'calculate 的核算模式。' },
         values: { type: 'object', additionalProperties: true, description: 'calculate 的数值，字段见 schema；RMB 需 seaMax 和 rebate，自有工厂倒推需 receive、seaMax、tax 和 rebate。' },
-        items: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'quotation 的多产品数组，每项传 mode、values 和 factoryId 或 factory；同一客户才能合并。' },
+        items: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'quotation 的多产品数组，每项可传 historyId 直接使用历史快照，或传 mode、values 和 factoryId 或 factory；同一客户才能合并。' },
         container: { type: 'object', additionalProperties: true, description: '同柜方案。传 basis（auto/net/gross/volume/manual）、customer、customerTerm、place、etd、origin、destination、containerType、sea、seaMax、local，以及 items。每项含 mode、values（qty 为销售净重）、可选 factory、gross（kg）、volume（CBM）、share（百分数）、directSea、directLocal、directNote、actualCost（自有工厂 USD/kg）。' },
         includeCosting: { type: 'boolean', description: 'quotation 或 containerQuotation 是否包含内部成本数据；默认 true，false 时只生成客户 Quotation。' },
         factoryId: { type: 'string', description: 'quotation 可选关联的已保存工厂报价 id，用于展示工厂、规格包装和交期。' },
@@ -101,7 +149,16 @@ export async function apply(ctx, config) {
         const settings = args.provider && args.model ? { provider: args.provider, model: args.model } : null;
         return service.execute({ action: 'saveSettings', revision: args.revision, settings }, exec.signal);
       }
-      return service.execute(args, exec.signal);
+      return service.execute(args, exec.signal).then(value => {
+        if (args.action === 'backupBatches') return { batches: value };
+        if (args.action === 'operationStatus') return { found: value != null, ...value };
+        return value;
+      }).catch(error => {
+        if (error?.conflict || error?.operationId) {
+          return { error: error.message, conflict: error.conflict, operationId: error.operationId };
+        }
+        throw error;
+      });
     },
   }));
 }

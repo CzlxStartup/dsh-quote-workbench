@@ -284,3 +284,18 @@ test('USD quotation shifts formula references and omits VAT/rebate inputs', () =
   assert.match(cost, /\$B\$29/);
   assert.match(cost, /人民币利润/);
 });
+
+test('quotation keeps ETD spacing and uses the earliest available factory date', () => {
+  const values = { ...defaults, ...samples.rmb, customer: 'Polar Feed', etd: '  Early December / TBD  ' };
+  const items = [null, '2027-01-03', '2027-02-03'].map((validity, index) => ({
+    mode: 'rmb', values: { ...values, product: 'Sample ' + index },
+    result: calculate(values, 'rmb'), highFreightResult: calculate({ ...values, sea: values.seaMax }, 'rmb'),
+    factory: { ...factory, validity },
+  }));
+  const output = buildQuotationWorkbook({ items, generatedAt: new Date('2026-11-16T12:03:57Z'), includeCosting: false });
+  const entries = unzip(output.buffer);
+  const quote = entries.get('xl/worksheets/sheet1.xml');
+  assert.match(quote, />  Early December \/ TBD  <\/t>/);
+  assert.match(quote, /3 January 2027/);
+  assert.equal(entries.has('xl/worksheets/sheet2.xml'), false);
+});

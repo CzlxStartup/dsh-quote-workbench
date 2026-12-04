@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "service.js",
+    "espocrm.js",
     "domain.js",
     "xlsx.js",
     "client.js",

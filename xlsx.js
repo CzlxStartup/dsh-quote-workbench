@@ -62,10 +62,8 @@ function longDateFromKey(key) {
 function quoteValidity(items, generatedAt) {
   const today = dayKey(generatedAt);
   const fallback = dayKey(addDays(generatedAt, 30));
-  const dates = items.map(item => {
-    const validity = normalizeFactoryDate(item.factory?.validity);
-    return validity && validity >= today ? validity : fallback;
-  });
+  const dates = items.map(item => normalizeFactoryDate(item.factory?.validity))
+    .filter(validity => validity && validity >= today);
   return `Until 14:00 Beijing time, ${longDateFromKey(dates.sort()[0] || fallback)}`;
 }
 function paymentText(values) {
@@ -391,7 +389,7 @@ function quoteSheet({ items, quoteNo, generatedAt, dateText, sameContainer }) {
     const specification = [factory?.purity, factory?.packing].filter(Boolean).join('; ');
     const factoryName = factory?.factory || (item.mode === 'own' ? 'Own factory' : '');
     const remark = [factory?.hazard, factory?.quality].filter(Boolean).join('; ');
-    const etdText = String(item.values.etd ?? '').trim();
+    const etdText = String(item.values.etd ?? '');
     const set = (col, value, style) => {
       if (value !== undefined && value !== null && value !== '') sheet.cell(row, col, value, style);
     };

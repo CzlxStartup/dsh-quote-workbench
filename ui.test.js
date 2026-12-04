@@ -98,7 +98,7 @@ const addDays = (value, days) => {
   const [year, month, day] = value.split('-').map(Number);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 };
-async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
+async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest } = {}) {
   const driver = renderer(), requests = [], downloads = [], sessionValues = storedSession || new Map();
   const memory = { revision: 7, factories: [], products: [], history: [], freights: [], containers: [], ...copy(seed) };
   class FakeBlob {
@@ -120,8 +120,11 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
       assert.equal(options.method, 'POST');
       const input = JSON.parse(options.body); requests.push(input);
       let value;
-      if (input.action === 'list') value = memory;
+      if (input.action === 'crmState') value = { enabled: false, scope: 'local' };
+      else if (input.action === 'crmTest' && crmTest) value = crmTest;
+      else if (input.action === 'list') value = memory;
       else if (input.action === 'settings') value = { effective: null };
+      else if (input.action === 'models') value = { providers: [], defaultModel: null };
       else if (input.action === 'parse') {
         assert.ok(parseResponses.length, 'AI parse must have an explicit fixture response');
         value = parseResponses.shift();
@@ -156,7 +159,7 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
     },
   });
   vm.runInContext(`${domainSource}\n${uiSource}\n;globalThis.testUI = createUI; globalThis.testCalculate = calculate; globalThis.testCalculateContainer = calculateContainer;`, sandbox, { filename: 'quote-workbench-ui.vm.js' });
-  const createApp = () => sandbox.testUI(driver.React, { locale: { subscribe: () => () => {}, getSnapshot: () => 'zh-CN' } }, s => s, '').App;
+  const createApp = () => sandbox.testUI(driver.React, { locale: { subscribe: () => () => {}, getSnapshot: () => 'zh-CN' } }, s => s, '')[component];
   let App = createApp();
   driver.mount(App); await driver.flush(); t.after(() => driver.dispose());
   const api = {
@@ -191,6 +194,20 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null) {
   };
   return api;
 }
+
+test('CRM connection test shows business labels for the six API entities', async t => {
+  const mapping = {
+    products: 'QwProduct', factories: 'QwFactoryQuote', freights: 'QwFreightQuote',
+    history: 'QwCalculation', containers: 'QwContainerPlan', items: 'QwContainerItem',
+  };
+  const permissions = Object.fromEntries(Object.keys(mapping).map(kind => [kind, { read: true }]));
+  const app = await mount(t, {}, [], null, { component: 'Settings', crmTest: { mapping, permissions } });
+  await app.change('HTTPS 站点', 'https://crm.example');
+  await app.click('测试连接');
+  const names = all(app.tree, node => node.type === 'li').map(node => text(node).split(' · ')[0]);
+  assert.deepEqual(names, ['产品目录', '工厂报价', '货代报价', '报价核算', '同柜方案', '同柜明细']);
+  assert.doesNotMatch(text(app.tree), /Qw[A-Z]/);
+});
 
 test('same-container entry falls back to weight, then recalculates by volume and saves the plan', async t => {
   const values = { sell: 5, buy: 14, fx: 7, tax: 13, rebate: 13, transport: 0, credit: 0, interest: 0, months: 0 };

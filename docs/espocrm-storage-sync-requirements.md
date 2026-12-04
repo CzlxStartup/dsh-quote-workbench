@@ -26,16 +26,16 @@ AI 解析模型选择继续使用本机 DSH 已注册的提供方与模型，浏
 
 ## 2. 实体、标识与通用校验
 
-| 工作台数据 | EspoCRM 逻辑实体名 | 关系和唯一性 |
-| --- | --- | --- |
-| `products` | `QwProduct` | 同一业务数据集内，规范化 CAS 在有效手工目录中唯一。删除覆盖可恢复报价和核算派生值。 |
-| `factories` | `QwFactoryQuote` | 可按 CAS 关联目录，CAS 与报价日期可查询。组合字段用于筛选，记录以稳定 ID 区分。 |
-| `freights` | `QwFreightQuote` | 按起运地、目的地、运输方式、有效期和费用口径查询，记录以稳定 ID 区分。 |
-| `history` | `QwCalculation` | 可关联工厂报价，另存工厂快照。CAS、客户和核算日期支持检索，记录以稳定 ID 区分。 |
-| `containers` | `QwContainerPlan` | 一条柜级方案关联一至多条明细。可关联货代报价，保存引用时的快照。 |
-| `containers[].container.items[]` | `QwContainerItem` | 必须属于一条方案。同一方案内明细 ID 稳定，顺序唯一。可关联工厂报价，保留工厂快照。由历史核算带入时保留已带入的数值。 |
+| 工作台数据 | EspoCRM 前台实体名称 | Czhen 实体 API 名 | 关系和唯一性 |
+| --- | --- | --- | --- |
+| `products` | 产品目录（Product Catalog） | `QwProduct` | 同一业务数据集内，规范化 CAS 在有效手工目录中唯一。删除覆盖可恢复报价和核算派生值。 |
+| `factories` | 工厂报价（Factory Quote） | `QwFactoryQuote` | 可按 CAS 关联目录，CAS 与报价日期可查询。组合字段用于筛选，记录以稳定 ID 区分。 |
+| `freights` | 货代报价（Freight Quote） | `QwFreightQuote` | 按起运地、目的地、运输方式、有效期和费用口径查询，记录以稳定 ID 区分。 |
+| `history` | 报价核算（Quote Calculation） | `QwCalculation` | 可关联工厂报价，另存工厂快照。CAS、客户和核算日期支持检索，记录以稳定 ID 区分。 |
+| `containers` | 同柜方案（Container Plan） | `QwContainerPlan` | 一条柜级方案关联一至多条明细。可关联货代报价，保存引用时的快照。 |
+| `containers[].container.items[]` | 同柜明细（Container Item） | `QwContainerItem` | 必须属于一条方案。同一方案内明细 ID 稳定，顺序唯一。可关联工厂报价，保留工厂快照。由历史核算带入时保留已带入的数值。 |
 
-以上为逻辑名。部署时以目标 CRM 元数据返回的实体与字段 API 名为准，包括自定义前缀 `c`。表中的字段键沿用插件字段名，嵌套字段可映射为 CRM 结构化列，历史输入及结果须能无损还原为工具与备份所需结构。稳定的工作台 ID `externalId` 在数据集及实体内唯一，建立数据库唯一索引，与 EspoCRM `id` 映射。覆盖保留 ID，另存生成新 ID。明细顺序、引用和原始业务时间随迁移保留。每条记录保留 CRM 创建人、修改人、创建与更新时间。原始来源身份或时间缺失时显示未知，迁移操作者与原业务操作者分开记载。 [EspoCRM Entity Manager](https://docs.espocrm.com/administration/entity-manager/) · [数据库索引](https://docs.espocrm.com/development/db-indexes/)
+CRM 菜单、记录页面和工作台连接测试统一使用前台实体名称。集成使用目标 CRM 元数据返回的实体与字段 API 名，包括目标环境可能存在的自定义前缀 `c`。表中的字段键沿用插件字段名，嵌套字段可映射为 CRM 结构化列，历史输入及结果须能无损还原为工具与备份所需结构。稳定的工作台 ID `externalId` 在数据集及实体内唯一，建立数据库唯一索引，与 EspoCRM `id` 映射。覆盖保留 ID，另存生成新 ID。明细顺序、引用和原始业务时间随迁移保留。每条记录保留 CRM 创建人、修改人、创建与更新时间。原始来源身份或时间缺失时显示未知，迁移操作者与原业务操作者分开记载。 [EspoCRM Entity Manager](https://docs.espocrm.com/administration/entity-manager/) · [数据库索引](https://docs.espocrm.com/development/db-indexes/)
 
 | 通用字段 | 类型 | 约束 |
 | --- | --- | --- |

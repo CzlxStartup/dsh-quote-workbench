@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { basic, costs, params, factoryFields, productFields, freightFields, validateDatabase, validateRecord, validateCalculation, calculate, calculateContainer, validateContainerPlan, lookupCreditRate, averageFreights, normalizeCas, normalizeFactoryDate, catalogProducts, extractHazard, englishText } from './domain.js';
+import { basic, costs, params, factoryFields, productFields, freightFields, validateDatabase, validateRecord, validateCalculation, calculate, calculateContainer, validateContainerPlan, lookupCreditRate, averageFreights, businessDateString, normalizeCas, normalizeFactoryDate, catalogProducts, extractHazard, englishText } from './domain.js';
 import { buildQuotationWorkbook } from './xlsx.js';
+import { crmActions } from './espocrm.js';
 
 const INCOTERMS = ['EXW', 'FCA', 'FOB', 'CFR', 'CIF'];
 const SESSION_ID = `dsh-quote-workbench-${randomUUID()}`;
@@ -173,17 +174,34 @@ function quotationFile(file) {
 }
 
 export class QuoteWorkbench {
-  constructor(storage, llm, defaultSelection) {
+  constructor(storage, llm, defaultSelection, crm = null) {
     this.storage = storage;
     this.llm = llm;
     this.defaultSelection = defaultSelection ?? (() => null);
     this.tail = Promise.resolve();
+    this.crm = crm;
   }
   async execute(input, signal) {
     if (!input || typeof input !== 'object') throw Error('操作参数必须是对象');
+    if (this.crm?.configured() && crmActions.has(input.action)) {
+      return this.crm.execute(input, signal);
+    }
     const sharedWrite = SHARED_WRITES.includes(input.action);
     if (!sharedWrite && !CONTAINER_WRITES.includes(input.action)) return this.perform(input, signal);
-    return this.enqueueWrite(() => this.perform(input, signal));
+    return this.enqueueWrite(() => this.crm?.configured() && crmActions.has(input.action) ? this.crm.execute(input, signal) : this.perform(input, signal));
+  }
+  localBackup() {
+    const { settings, ...data } = this.storage.get();
+    return { ...data, products: data.products ?? [], containers: data.containers ?? [], schemaVersion: 1 };
+  }
+  async restoreLocal(data) {
+    validateDatabase(data);
+    const previous = this.storage.get();
+    const next = { ...previous, revision: previous.revision + 1 };
+    for (const kind of ['products', 'factories', 'freights', 'history', 'containers']) {
+      next[kind] = (data[kind] ?? []).map(row => ({ ...row, id: row.id || randomUUID() }));
+    }
+    await this.storage.set(next);
   }
   enqueueWrite(run) {
     const task = this.tail.then(run);
@@ -258,17 +276,28 @@ export class QuoteWorkbench {
       basic, costs, params, factoryFields, freightFields, productFields,
       modes: ['rmb', 'usd', 'own'], containerBases: ['auto', 'net', 'gross', 'volume', 'manual'],
     };
-    if (action === 'list' || action === 'export') return db;
+    if (action === 'list') return db;
+    if (action === 'export') return this.localBackup();
     if (action === 'settings') return { settings: db.settings, revision: db.revision, effective: this.effective(db.settings) };
     if (action === 'models') return this.listModels(db.settings);
     if (action === 'parse') return this.parse(input.raw, db.settings, signal);
     if (action === 'credit') return { result: lookupCreditRate(input.country, input.months, input.payment) };
-    if (action === 'average') return { result: averageFreights(input.rows, input.today) };
+    if (action === 'average') return { result: averageFreights(input.rows, input.today ?? (this.crm?.configured() ? businessDateString() : undefined)) };
     if (action === 'calculate') {
       if (!validateCalculation(input.values, input.mode)) throw Error('核算数据不完整或超出有效范围');
       return { result: calculate(input.values, input.mode), highFreightResult: calculate({ ...input.values, sea: input.values.seaMax }, input.mode) };
     }
     if (action === 'containerCalculate') return calculateContainer(input.container);
+    if (this.crm?.configured() && ['quotation', 'containerQuotation'].includes(action)) {
+      const remote = await this.crm.snapshot(signal).catch(error => {
+        const references = input.factoryId || input.items?.some(item => item?.historyId || item?.snapshotHistoryId || item?.factoryId);
+        if (input.includeCosting === false && !references && (error.status === 0 || error.status >= 500)) return null;
+        throw error;
+      });
+      if (input.includeCosting !== false && !remote?.connection.canCost) throw Error('当前 CRM 身份无权导出内部成本数据。');
+      db.factories = remote?.factories ?? [];
+      db.history = remote?.history ?? [];
+    }
     if (action === 'containerQuotation') {
       const result = validateContainerPlan(input.container);
       if (!result.items[0].values.customer?.trim()) throw Error('请先填写客户名称再导出同柜报价单。');
@@ -283,10 +312,25 @@ export class QuoteWorkbench {
         ? input.items
         : [{ mode: input.mode, values: input.values, factoryId: input.factoryId, factory: input.factory }];
       const items = rawItems.map(item => {
+        const saved = item.historyId && db.history.find(row => row.id === item.historyId);
+        if (item.historyId && (!saved || saved.restricted)) throw Error('核算记录不存在或当前身份无权读取。');
+        const editing = item.snapshotHistoryId && db.history.find(row => row.id === item.snapshotHistoryId && !row.restricted);
+        const snapshot = saved?.factorySnapshot || (editing?.factoryId === item.factoryId ? editing?.factorySnapshot : null);
+        if (saved) {
+          const { result: _result, ...compatibility } = saved.compatibilityValues ?? {};
+          const values = { ...saved.values, ...compatibility };
+          values.seaMax ??= values.sea;
+          if (saved.mode === 'rmb') values.rebate ??= values.tax;
+          if (saved.mode === 'own') {
+            values.rebate ??= 0;
+            values.receive ??= values.fx;
+          }
+          item = { mode: saved.mode, values, factoryId: saved.factoryId ?? item.factoryId, factory: snapshot ?? item.factory };
+        }
         if (!validateCalculation(item?.values, item?.mode)) throw Error('核算数据不完整或超出有效范围');
         if (!item.values.product?.trim()) throw Error('请先填写产品名称再导出报价单');
         if (!englishText(item.values.etd)) throw Error('ETD 只能输入英文字符、数字和标点。');
-        let factory = item.factoryId ? db.factories.find(row => row.id === item.factoryId) : null;
+        let factory = snapshot || (item.factoryId ? db.factories.find(row => row.id === item.factoryId) : null);
         if (!factory && item.factory && typeof item.factory === 'object' && !Array.isArray(item.factory)) factory = item.factory;
         if (!factory && item.mode !== 'own') throw Error('缺少对应工厂报价，请重新选择工厂报价后再输出');
         return {

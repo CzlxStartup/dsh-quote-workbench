@@ -65,13 +65,21 @@ function normalizeCas(value) {
 }
 function normalizeFactoryDate(value) {
   const match = String(value ?? '').trim().match(/^(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})$/);
-  return match ? `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}` : '';
+  const iso = match ? `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}` : '';
+  return validDate(iso) ? iso : '';
 }
 /** Local calendar date for form defaults; unlike toISOString this never shifts across midnight or time zones. */
 function localDateString(date = new Date()) {
   if (!(date instanceof Date) || !Number.isFinite(date.getTime())) return '';
   const pad = value => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+function businessDateString(date = new Date()) {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
 }
 const chineseNumbers = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
 const spelledNumbers = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, sixty: 60, ninety: 90 };
@@ -159,11 +167,11 @@ function catalogProducts(db) {
     if (record?.mode === 'usd') continue; // USD calculations hide VAT/rebate; keep the last RMB/own binding
     const values = record?.values ?? {};
     const cas = normalizeCas(values.cas);
-    if (cas) learn(cas, values.tax, values.rebate);
+    if (/^\d{2,7}-\d{2}-\d$/.test(cas)) learn(cas, values.tax, values.rebate);
   }
   for (const quote of db.factories ?? []) {
     const cas = normalizeCas(quote?.cas);
-    if (!cas) continue;
+    if (!/^\d{2,7}-\d{2}-\d$/.test(cas)) continue;
     learn(cas, quote.tax, quote.rebate);
     const hazard = filterText(quote.hazard);
     if (hazard && !hazards.has(cas)) hazards.set(cas, hazard);
@@ -568,4 +576,4 @@ function parseQuotes(raw) {
       validity:normalizeFactoryDate(explicit.validity) || String(explicit.validity ?? '').trim()};
   });
 }
-export {normalizeCas,normalizeFactoryDate,localDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,calculateContainer,validateContainerPlan,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
+export {normalizeCas,normalizeFactoryDate,localDateString,businessDateString,validityDuration,addValidityDate,factoryValidity,historyMatches,catalogProducts,basic,costs,params,factoryFields,productFields,freightFields,defaults,samples,transportModes,creditCountries,lookupCreditRate,calculate,calculateContainer,validateContainerPlan,fcaCost,cfrCost,factoryQuantityKg,validRebate,hasChinese,englishText,validateCalculation,parseQuotes,extractHazard,validateRecord,validateDatabase,averageFreights,freightRoute,freightBasis,freightContainerTypes,freightUnits,freightBulkyOptions};
