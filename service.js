@@ -173,24 +173,17 @@ function quotationFile(file) {
 }
 
 export class QuoteWorkbench {
-  constructor(storage, llm, defaultSelection, sync) {
+  constructor(storage, llm, defaultSelection) {
     this.storage = storage;
     this.llm = llm;
     this.defaultSelection = defaultSelection ?? (() => null);
-    this.sync = sync ?? null;
     this.tail = Promise.resolve();
   }
   async execute(input, signal) {
     if (!input || typeof input !== 'object') throw Error('操作参数必须是对象');
-    const syncWrite = ['syncSetup', 'syncNow', 'syncResolve', 'syncAuth', 'syncLogout'].includes(input.action);
     const sharedWrite = SHARED_WRITES.includes(input.action);
-    if (!sharedWrite && !syncWrite && !CONTAINER_WRITES.includes(input.action)) return this.perform(input, signal);
-    return this.enqueueWrite(async () => {
-      const result = await this.perform(input, signal);
-      // 业务写入成功后，后台把受影响记录推到飞书；失败只标记待同步。
-      if (sharedWrite && input.action !== 'saveSettings' && this.sync) this.sync.schedulePush();
-      return result;
-    });
+    if (!sharedWrite && !CONTAINER_WRITES.includes(input.action)) return this.perform(input, signal);
+    return this.enqueueWrite(() => this.perform(input, signal));
   }
   enqueueWrite(run) {
     const task = this.tail.then(run);
@@ -310,48 +303,6 @@ export class QuoteWorkbench {
       }
       return quotationFile(buildQuotationWorkbook({ items, includeCosting: input.includeCosting !== false }));
     }
-    if (action === 'syncStatus') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.status();
-    }
-    if (action === 'syncSetup') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.setup(input);
-    }
-    if (action === 'syncNow') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.now();
-    }
-    if (action === 'syncResolve') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.resolve(input);
-    }
-    if (action === 'syncAuthUrl') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return { url: await this.sync.authorizeUrl(input.base) };
-    }
-    if (action === 'syncAuth') {
-      if (!this.sync) throw Error('同步服务未启用');
-      await this.sync.exchangeCode(input.code);
-      return this.sync.status();
-    }
-    if (action === 'syncLogout') {
-      if (!this.sync) throw Error('同步服务未启用');
-      await this.sync.logout();
-      return this.sync.status();
-    }
-    if (action === 'syncInspect') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.inspectTables();
-    }
-    if (action === 'syncEnsureTables') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return this.sync.ensureTablesOnly();
-    }
-    if (action === 'syncSample') {
-      if (!this.sync) throw Error('同步服务未启用');
-      return { kind: String(input.kind || 'factories'), records: await this.sync.sampleRemote(String(input.kind || 'factories'), Number(input.limit) || 2) };
-    }
     if (!SHARED_WRITES.includes(action) && !CONTAINER_WRITES.includes(action)) throw Error('未知操作');
     if (input.revision !== stored.revision) throw Error('记录已更新，请刷新后重试，避免覆盖其他窗口的修改');
     if (CONTAINER_WRITES.includes(action)) {
@@ -463,19 +414,6 @@ export class QuoteWorkbench {
         const saved = { ...next, id: randomUUID() };
         if (input.kind === 'products') db.products.push(saved);
         else db[input.kind].unshift(saved);
-      }
-    }
-    if (this.sync) {
-      if (action === 'import') {
-        for (const key of ['factories', 'freights', 'history', 'products']) this.sync.mark('import', key, db[key].map(row => row.id));
-      } else if (action === 'delete') {
-        this.sync.mark('delete', input.kind, [input.id]);
-      } else if (action === 'update') {
-        this.sync.mark('update', input.kind, [input.id]);
-      } else {
-        // add：新记录 id 是刚生成的 saved.id（在 else 分支内局部变量）；从 db 头部取最新记录。
-        const created = input.kind === 'products' ? db.products[db.products.length - 1] : db[input.kind][0];
-        if (created) this.sync.mark('add', input.kind, [created.id]);
       }
     }
     db.revision++;

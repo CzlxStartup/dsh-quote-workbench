@@ -15,7 +15,6 @@
     "service.js",
     "domain.js",
     "xlsx.js",
-    "feishu.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

@@ -40,8 +40,6 @@ function createUI(React, ctx, t, css) {
   // Every unsaved page draft shares one session cache and expires five minutes after leaving the panel.
   const draftStorageKey = 'quote-workbench.drafts.v2', draftTtlMs = 5 * 60 * 1000;
   const tabKeys = ['factory', 'calc', 'container', 'freight', 'history', 'products'];
-  const TABLE_LABELS = { factories: '工厂报价', freights: '货代报价', history: '核算记录', products: '产品目录' };
-  const FIELD_LABELS = { cas: 'CAS 号', quoteDate: '报价日期', quoteCountry: '报价国家', customer: '客户', product: '产品', sell: '对客单价', sea: '国际运费', local: '国内费用', agent: '货代名称', origin: '起运地', destination: '目的地', transportMode: '运输方式', price: '报价单价', tax: '增值税率', rebate: '退税率', hazard: '货物危险性', name: '产品名称', qty: '数量', mode: '核算方式' };
   const calcModes = ['rmb', 'usd', 'own'];
   const blankCalc = mode => ({ ...defaults, ...(mode === 'rmb' ? { fx: null } : {}), seaMax: null });
   function blankCalcCache() {
@@ -365,8 +363,6 @@ function createUI(React, ctx, t, css) {
     const [factory, setFactory] = useState(restored.factory.form), [freight, setFreight] = useState(restored.freight);
     const [raw, setRaw] = useState(restored.factory.raw), [pending, setPending] = useState(restored.factory.pending), [index, setIndex] = useState(restored.factory.index), [selected, setSelected] = useState(restored.selected), [selectedHistory, setSelectedHistory] = useState(restored.selectedHistory), [historySource, setHistorySource] = useState(restored.historySource), [source, setSource] = useState(restored.calc.sources[restored.calc.mode]);
     const [parseModel, setParseModel] = useState(null), [parsing, setParsing] = useState(false);
-    const [sync, setSync] = useState(null);
-    const refreshSync = () => api({ action: 'syncStatus' }).then(setSync).catch(() => {});
     const [editing, setEditing] = useState(restored.factory.editing), [product, setProduct] = useState(restored.product), [productEditing, setProductEditing] = useState(restored.productEditing), [catalogSearch, setCatalogSearch] = useState(restored.catalogSearch);
     const [historyFilter, setHistoryFilter] = useState(restored.historyFilter);
     const [includeCosting, setIncludeCosting] = useState(true);
@@ -493,7 +489,6 @@ function createUI(React, ctx, t, css) {
         .catch(e => { if (e.name !== 'AbortError') setError(e.message); });
       return () => controller.abort();
     }, []);
-    useEffect(() => { refreshSync(); }, []);
     useEffect(() => { if (historySource && db && !db.history.some(row => row.id === historySource)) setHistorySource(null); }, [historySource, db]);
     useEffect(() => { try { if (typeof localStorage !== 'undefined') localStorage.setItem(zoomStorageKey, String(zoom)); } catch { /* 隐私模式或宿主禁用存储时保持当前缩放 */ } }, [zoom]);
     useEffect(() => {
@@ -516,7 +511,7 @@ function createUI(React, ctx, t, css) {
       lock.current = true; setBusy(true); setError(''); setMessage('');
       try { await fn(); } catch (e) { setError(e.message); } finally { lock.current = false; setBusy(false); }
     }
-    async function mutate(input) { const next = await api({ ...input, revision: db.revision }); setDb(next); setSelected([]); setSelectedHistory([]); setMessage(t('已保存。')); refreshSync(); }
+    async function mutate(input) { const next = await api({ ...input, revision: db.revision }); setDb(next); setSelected([]); setSelectedHistory([]); setMessage(t('已保存。')); }
     const button = (text, onClick, extra = {}) => h('button', { type: 'button', disabled: busy, onClick, ...extra }, t(text));
     const note = text => h('p', { className: 'qw-note' }, text);
     const costingOption = () => h('label', { className: 'qw-check qw-export-option', title: t('同时导出内部成本页') }, h('input', { type: 'checkbox', checked: includeCosting, 'aria-label': t('包含成本数据'), onChange: e => setIncludeCosting(e.target.checked) }), t('包含成本数据'));
@@ -784,7 +779,7 @@ function createUI(React, ctx, t, css) {
         h('div', { className: 'qw-item-actions' }, button('删除', () => remove('freights', row))));
     }
     function historyRow(row) {
-      // 旧数据（如飞书同步早期拉下的记录）只有 values、没有 result，这里按 values 现算，避免渲染崩溃。
+      // 旧数据可能只有 values、没有 result，这里按 values 现算，避免渲染崩溃。
       const values = historyValues(row);
       const computed = row.result || calculate(values, row.mode);
       const a = computed && typeof computed === 'object' ? computed : { unit: NaN, rmb: NaN, landed: NaN, profit: NaN, margin: NaN };
@@ -1343,80 +1338,18 @@ function createUI(React, ctx, t, css) {
             h('button', { type: 'button', title: t('缩小（Ctrl + -）'), 'aria-label': t('缩小'), disabled: zoom === zoomSteps[0], onClick: () => setZoom(current => stepZoom(current, -1)) }, 'A−'),
             h('button', { type: 'button', className: 'qw-zoom-value', title: t('恢复默认大小（Ctrl + 0）'), onClick: () => setZoom(1) }, `${Math.round(zoom * 100)}%`),
             h('button', { type: 'button', title: t('放大（Ctrl + =）'), 'aria-label': t('放大'), disabled: zoom === zoomSteps[zoomSteps.length - 1], onClick: () => setZoom(current => stepZoom(current, 1)) }, 'A+')),
-          button('刷新记录', () => run(async () => { setDb(await api({ action: 'list' })); setSelected([]); refreshSync(); })),
-          sync?.configured && button(sync.pending ? '同步飞书（有待同步）' : '同步飞书', () => run(async () => { setSync(await api({ action: 'syncNow' })); setDb(await api({ action: 'list' })); })),
+          button('刷新记录', () => run(async () => { setDb(await api({ action: 'list' })); setSelected([]); })),
           button('导出备份', () => run(exportBackup), { disabled: busy || !db }),
           button('导入备份', () => fileInput.current.click(), { disabled: busy || !db }),
           h('input', { ref: fileInput, hidden: true, type: 'file', accept: '.json,application/json', onChange: importBackup }))),
       h('nav', { className: 'qw-tabs', 'aria-label': t('报价工作台') }, ...[['factory','工厂报价'],['calc','报价核算'],['container','同柜核算'],['freight','货代报价'],['history','核算记录'],['products','产品目录']].map(([key,label]) => button(label, () => { setTab(key); setMessage(''); }, { key, 'aria-current': tab === key ? 'page' : undefined }))),
       (error || message) && h('div', { className: 'qw-alerts' }, error && h('p', { className: 'qw-error', role: 'alert' }, error), message && h('p', { className: 'qw-status', role: 'status' }, message)),
-      sync?.conflicts?.length ? h('div', { className: 'qw-alerts' }, h('p', { className: 'qw-error', role: 'alert' }, t('检测到飞书端与本地同时修改了以下记录，请选择保留哪一端：')),
-        sync.conflicts.map(c => h('div', { key: `${c.kind}:${c.id}`, className: 'qw-conflict' },
-          h('span', null, `${TABLE_LABELS[c.kind] || c.kind} · ${c.name || c.id}：${c.fields.map(f => t(FIELD_LABELS[f.key] || f.key)).join('、')}`),
-          h('span', { className: 'qw-conflict-actions' },
-            button('保留本地', () => run(async () => { setSync(await api({ action: 'syncResolve', kind: c.kind, id: c.id, choices: Object.fromEntries(c.fields.map(f => [f.key, 'local'])) })); }), { className: 'qw-mini' }),
-            button('采用远端', () => run(async () => { setSync(await api({ action: 'syncResolve', kind: c.kind, id: c.id, choices: Object.fromEntries(c.fields.map(f => [f.key, 'remote'])) })); setDb(await api({ action: 'list' })); }), { className: 'qw-mini' }))))) : null,
       body,
       h('p', { className: 'qw-foot-note' }, t('记录保存在 Harness 中；未保存的草稿在离开工作台后保留 5 分钟，超过 5 分钟未操作则清空。支持导入原工作台的 JSON 备份。'))));
   }
   function Settings() {
     useSyncExternalStore(fn => ctx.locale.subscribe(fn), () => ctx.locale.getSnapshot());
     const [state, setState] = useState(null), [choice, setChoice] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState(''), [status, setStatus] = useState('');
-    const [sync, setSync] = useState(null), [syncBusy, setSyncBusy] = useState(false), [syncMsg, setSyncMsg] = useState(''), [syncErr, setSyncErr] = useState('');
-    const [appId, setAppId] = useState(''), [appSecret, setAppSecret] = useState(''), [appToken, setAppToken] = useState(''), [enable, setEnable] = useState(false);
-    const [authCode, setAuthCode] = useState('');
-    function applySync(s) {
-      setSync(s);
-      if (s?.settings) { setAppToken(s.settings.appToken || ''); setEnable(Boolean(s.settings.enable)); }
-      // 已保存的 App ID 回填（App Secret 永不回传，留空表示沿用已保存值）。
-      if (s?.credential?.appId) setAppId(s.credential.appId);
-    }
-    async function loadSync() {
-      setSyncErr(''); setSyncMsg('');
-      try { applySync(await api({ action: 'syncStatus' })); } catch (e) { setSyncErr(e.message); }
-    }
-    async function saveSync() {
-      setSyncBusy(true); setSyncErr(''); setSyncMsg('');
-      try {
-        // 只有同时填了 App ID 和 App Secret 才提交新凭据；否则沿用已保存的（Secret 从不回填明文）。
-        const credential = appId && appSecret ? { appId, appSecret } : undefined;
-        const s = await api({ action: 'syncSetup', credential, appToken, enable });
-        applySync(s); setAppSecret('');
-        setSyncMsg(s?.warning ? `${t('配置已保存，但同步未就绪')}：${s.warning}` : t('飞书同步设置已保存，并已检查/创建数据表。'));
-      } catch (e) { setSyncErr(e.message); } finally { setSyncBusy(false); }
-    }
-    async function runSync() {
-      setSyncBusy(true); setSyncErr(''); setSyncMsg('');
-      try { applySync(await api({ action: 'syncNow' })); setSyncMsg(t('已完成一次全量拉取与推送。')); }
-      catch (e) { setSyncErr(e.message); } finally { setSyncBusy(false); }
-    }
-    async function startAuth() {
-      setSyncBusy(true); setSyncErr(''); setSyncMsg('');
-      try {
-        const base = (typeof location !== 'undefined' && location.origin) ? location.origin : '';
-        const { url } = await api({ action: 'syncAuthUrl', base });
-        // 新窗口打开飞书授权页。
-        if (typeof window !== 'undefined') window.open(url, '_blank', 'noopener');
-        else setSyncMsg(url);
-      } catch (e) { setSyncErr(e.message); } finally { setSyncBusy(false); }
-    }
-    async function submitAuthCode() {
-      setSyncBusy(true); setSyncErr(''); setSyncMsg('');
-      try {
-        // 用户可能粘贴整条回调 URL，从中提取 code。
-        const m = /[?&]code=([^&]+)/.exec(authCode);
-        const code = m ? decodeURIComponent(m[1]) : authCode.trim();
-        applySync(await api({ action: 'syncAuth', code }));
-        setAuthCode('');
-        setSyncMsg(t('飞书账号授权成功。'));
-      } catch (e) { setSyncErr(e.message); } finally { setSyncBusy(false); }
-    }
-    async function logoutAuth() {
-      setSyncBusy(true); setSyncErr(''); setSyncMsg('');
-      try { applySync(await api({ action: 'syncLogout' })); setSyncMsg(t('已退出飞书账号授权。')); }
-      catch (e) { setSyncErr(e.message); } finally { setSyncBusy(false); }
-    }
-    useEffect(() => { loadSync(); }, []);
     async function load() {
       setBusy(true); setError(''); setStatus('');
       try {
@@ -1456,35 +1389,6 @@ function createUI(React, ctx, t, css) {
           h('button', { type: 'button', disabled: busy, onClick: load }, t('刷新模型列表'))),
         error && h('p', { className: 'qw-settings-error', role: 'alert' }, error),
         status && h('p', { className: 'qw-settings-status', role: 'status' }, status),
-        h('hr', { className: 'qw-settings-sep' }),
-        h('h2', null, t('飞书同步')),
-        h('p', { className: 'qw-note' }, t('把工厂报价、货代报价、核算记录、产品目录同步到飞书多维表格（Bitable）。业务数据经飞书开放平台服务端接口读写，需先在飞书开放平台创建自建应用并开通多维表格权限。')),
-        h('label', { className: 'qw-settings-field' }, h('span', null, t('App ID')),
-          h('input', { type: 'text', value: appId, disabled: syncBusy, placeholder: t('飞书应用 App ID'), onChange: e => setAppId(e.target.value.trim()) })),
-        h('label', { className: 'qw-settings-field' }, h('span', null, t('App Secret')),
-          h('input', { type: 'password', value: appSecret, disabled: syncBusy, placeholder: sync?.credential?.configured ? t('已保存，留空则不修改') : t('飞书应用 App Secret'), onChange: e => setAppSecret(e.target.value.trim()) })),
-        h('label', { className: 'qw-settings-field' }, h('span', null, t('多维表格 app_token')),
-          h('input', { type: 'text', value: appToken, disabled: syncBusy, placeholder: t('多维表格 Base 的 app_token'), onChange: e => setAppToken(e.target.value.trim()) })),
-        h('label', { className: 'qw-check' }, h('input', { type: 'checkbox', checked: enable, disabled: syncBusy, onChange: e => setEnable(e.target.checked) }), t('启用飞书同步')),
-        h('h3', { className: 'qw-settings-subhead' }, t('个人账号授权')),
-        h('p', { className: 'qw-note' }, t('同步使用你本人的飞书账号身份。先保存上面的应用配置，再点击授权，登录飞书并同意后即可。此后你的修改会以你的名义写入多维表格的「最后修改人」列。')),
-        sync?.user?.authorized
-          ? h('div', { className: 'qw-settings-actions' },
-            h('span', { className: 'qw-note' }, `${t('当前已授权')}：${sync.user.name || sync.user.open_id}`),
-            h('button', { type: 'button', disabled: syncBusy, onClick: startAuth }, t('重新授权')),
-            h('button', { type: 'button', disabled: syncBusy, onClick: logoutAuth }, t('退出授权')))
-          : h('div', { className: 'qw-settings-actions' },
-            h('button', { type: 'button', className: 'qw-settings-primary', disabled: syncBusy || !sync?.credential?.configured, onClick: startAuth }, t('授权飞书账号'))),
-        h('label', { className: 'qw-settings-field' }, h('span', null, t('或粘贴授权码')),
-          h('input', { type: 'text', value: authCode, disabled: syncBusy, placeholder: t('从回调地址粘贴 code 或整条 URL'), onChange: e => setAuthCode(e.target.value) })),
-        h('div', { className: 'qw-settings-actions' },
-          h('button', { type: 'button', disabled: syncBusy || !authCode.trim(), onClick: submitAuthCode }, t('提交授权码'))),
-        sync && h('p', { className: 'qw-note' }, sync.configured ? t('飞书同步已就绪。') : t('飞书同步尚未配置完整（需 App ID、App Secret、app_token 与四张表）。')),
-        h('div', { className: 'qw-settings-actions' },
-          h('button', { type: 'button', className: 'qw-settings-primary', disabled: syncBusy, onClick: saveSync }, t('保存飞书设置')),
-          h('button', { type: 'button', disabled: syncBusy || !sync?.configured, onClick: runSync }, t('立即同步'))),
-        syncErr && h('p', { className: 'qw-settings-error', role: 'alert' }, syncErr),
-        syncMsg && h('p', { className: 'qw-settings-status', role: 'status' }, syncMsg),
         !state && !error && h('p', { className: 'qw-note' }, t('正在读取可用模型…')),
         state && h('p', { className: 'qw-note' }, state.effective ? `${t('当前生效')}：${state.effective.label}` : t('当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。')),
         state && !providers.length && h('p', { className: 'qw-note' }, t('没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。'))));
