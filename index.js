@@ -3,18 +3,22 @@ import schema from '@deepseek-ai/schemastery';
 import { QuoteWorkbench } from './service.js';
 import { EspoStorage, oauthCallbackPath } from './espocrm.js';
 
-export const inject = ['storageDomain', 'connection', 'tools', 'llm', 'credentials'];
+export const CRM_SYNC_ENABLED = false;
+
+export const inject = CRM_SYNC_ENABLED
+  ? ['storageDomain', 'connection', 'tools', 'llm', 'credentials']
+  : ['storageDomain', 'connection', 'tools', 'llm'];
 
 export const Config = schema.object({
-    crmEnabled: schema.boolean().default(false).volatile(),
-    crmUrl: schema.string().default('').volatile(),
+    crmEnabled: schema.boolean().default(false).hidden().volatile(),
+    crmUrl: schema.string().default('').hidden().volatile(),
     crmDataset: schema.string().default('').hidden().volatile(),
-    crmAuthMode: schema.string().default('apiKey').volatile(),
-    crmOAuthClientId: schema.string().default('').volatile(),
-    crmOAuthGrantId: schema.string().default('').volatile(),
+    crmAuthMode: schema.string().default('apiKey').hidden().volatile(),
+    crmOAuthClientId: schema.string().default('').hidden().volatile(),
+    crmOAuthGrantId: schema.string().default('').hidden().volatile(),
 });
 
-export async function apply(ctx, config) {
+export async function apply(ctx, config, { crmSyncEnabled = CRM_SYNC_ENABLED } = {}) {
   // 仅校验存储的“形状”（顶层字段与类型），不在此处对每条业务记录做严格校验。
   // 原因：storageDomain.open 会在插件启动时用此 schema 校验已持久化的数据；若历史数据里存在
   // 不完整或旧版本的记录（例如早期导入的、字段为空的旧记录），严格校验会让
@@ -56,15 +60,17 @@ export async function apply(ctx, config) {
     set: value => persist(() => value),
     setContainers: (containers, revision) => persist(current => ({ ...current, containers, revision })),
   };
-  const crm = new EspoStorage(ctx, config);
-  ctx.effect(() => () => crm.cancelAuthorization());
+  const crm = crmSyncEnabled ? new EspoStorage(ctx, config) : null;
+  if (crm) ctx.effect(() => () => crm.cancelAuthorization());
   const service = new QuoteWorkbench(storage, ctx.llm, defaultSelection, crm);
 
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
-  ctx.effect(() => ctx.connection.fetch.register({
-    path: oauthCallbackPath, methods: ['GET'],
-    fetch: request => crm.receiveAuthorization(new URL(request.url)),
-  }));
+  if (crm) {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: oauthCallbackPath, methods: ['GET'],
+      fetch: request => crm.receiveAuthorization(new URL(request.url)),
+    }));
+  }
   // Exact route on the shared, authenticated /api channel used by the Web GUI.
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/quote-workbench', methods: ['POST'], requestBody: 'buffered',
@@ -77,6 +83,7 @@ export async function apply(ctx, config) {
         catch { return json({ error: '请求内容不是有效 JSON' }, 400); }
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(90_000)]);
         if (['crmOAuthStart', 'crmOAuthFinish', 'crmTest', 'crmSave'].includes(input?.action)) {
+          if (!crm) return json({ error: 'EspoCRM 同步功能已关闭。' }, 403);
           const contentType = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
           const fetchSite = request.headers.get('Sec-Fetch-Site');
           if (contentType !== 'application/json' || (fetchSite && fetchSite !== 'same-origin')) {
@@ -90,13 +97,14 @@ export async function apply(ctx, config) {
           }) });
         }
         if (input?.action === 'crmState') {
+          if (!crm) return json({ value: { enabled: false, scope: 'local' } });
           if (input.probe && crm.configured()) {
             try { await crm.withConnection(async () => null, signal); } catch { /* 状态包含脱敏后的连接错误。 */ }
           }
           return json({ value: crm.state() });
         }
         if (input?.action === 'localBackup') {
-          if (crm.configured()) {
+          if (crm?.configured()) {
             await crm.withConnection(async (_call, status) => {
               if (!status.canManageBackups) throw Error('当前 CRM 身份无权读取切换前的本机备份。');
             }, signal);
@@ -104,6 +112,7 @@ export async function apply(ctx, config) {
           return json({ value: service.localBackup() });
         }
         if (input?.action === 'crmDisconnect') {
+          if (!crm) return json({ error: 'EspoCRM 同步功能已关闭。' }, 403);
           return json({ value: await service.enqueueWrite(async () => {
             if (input.confirm !== true || !input.data) throw Error('请提供已核对的回滚备份并确认。');
             await crm.withConnection(async (_call, status) => {
@@ -127,20 +136,29 @@ export async function apply(ctx, config) {
       }
     },
   }));
+  const baseActions = ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','containerCalculate','containerSave','containerDelete','containerQuotation','add','update','delete','import'];
+  const crmOnlyActions = ['restore','importPreflight','backupBatches','backupRollback','backupFreeze','operationStatus'];
+  const crmToolProperties = crm ? {
+    recordVersion: { type: 'integer', description: '打开 CRM 记录时读取的版本，用于覆盖、删除或恢复。' },
+    operationId: { type: 'string', description: 'CRM 写入的稳定幂等 ID，重试同一个动作须保留。operationStatus 也使用此 ID。' },
+    batchId: { type: 'string', description: 'importPreflight 返回的批次，供 import 或 backupRollback 使用。' },
+    frozen: { type: 'boolean', description: 'backupFreeze 使用，true 冻结，false 解冻。' },
+    confirm: { type: 'boolean', description: '核对全量替换范围后明确确认发布或回滚。' },
+  } : {};
   ctx.effect(() => ctx.tools.register({
     name: 'quote_workbench',
-    description: '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。CRM 的全量替换先运行 importPreflight，确认批次后再执行 import。写入前先读取记录，使用 revision 和 recordVersion，未知提交使用 operationStatus 查询 operationId。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。',
+    description: crm
+      ? '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。CRM 的全量替换先运行 importPreflight，确认批次后再执行 import。写入前先读取记录，使用 revision 和 recordVersion，未知提交使用 operationStatus 查询 operationId。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。'
+      : '管理报价工作台的工厂报价、货代报价、核算记录和产品目录；containerCalculate/containerSave/containerDelete/containerQuotation 用于同柜分摊、保存、删除和导出报价。还可用大模型解析报价文本、计算利润、查询信保费率。schema 返回字段定义；list/export 返回全部记录及 revision；settings 返回当前解析模型；models 列出 Harness 可用模型。parse 使用设置中选择的模型。quotation 根据单个或 items 多个核算数据生成可编辑 Excel 报价单（多个产品合并为一张英文 Quotation，并逐个生成内部 Costing 页），返回文件名与 base64 内容。saveSettings 修改解析模型，provider 和 model 都省略表示跟随 Harness 默认模型。import 替换全部记录。写入前先读取记录，取得 revision。产品目录的货物危险性从工厂报价按 CAS 汇集，手工目录值优先；工厂报价输入已有 CAS 时会自动代入目录中的货物危险性。',
     parameters: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['schema','list','export','parse','settings','models','saveSettings','credit','average','calculate','quotation','containerCalculate','containerSave','containerDelete','containerQuotation','add','update','delete','restore','import','importPreflight','backupBatches','backupRollback','backupFreeze','operationStatus'] },
-        kind: { type: 'string', enum: ['factories','freights','history','products','containers'], description: 'add/delete 的记录类型；update 支持 factories、freights、products 和 history。' },
+        action: { type: 'string', enum: crm ? [...baseActions, ...crmOnlyActions] : baseActions },
+        kind: crm
+          ? { type: 'string', enum: ['factories','freights','history','products','containers'], description: 'add/delete 的记录类型；update 支持 factories、freights、products 和 history。' }
+          : { type: 'string', enum: ['factories','freights','history','products'], description: 'add/delete 的记录类型；update 支持 factories、products 和 history。' },
         revision: { type: 'integer', description: '写入业务记录、同柜方案或解析设置时必填，使用最新 list 返回的 revision。' },
-        recordVersion: { type: 'integer', description: '打开 CRM 记录时读取的版本，用于覆盖、删除或恢复。' },
-        operationId: { type: 'string', description: 'CRM 写入的稳定幂等 ID，重试同一个动作须保留。operationStatus 也使用此 ID。' },
-        batchId: { type: 'string', description: 'importPreflight 返回的批次，供 import 或 backupRollback 使用。' },
-        frozen: { type: 'boolean', description: 'backupFreeze 使用，true 冻结，false 解冻。' },
-        confirm: { type: 'boolean', description: '核对全量替换范围后明确确认发布或回滚。' },
+        ...crmToolProperties,
         id: { type: 'string', description: 'update/delete/containerDelete 的记录 id；containerSave 提供 id 时更新原方案。' },
         record: { type: 'object', additionalProperties: true, description: 'add/update 的记录；字段见 schema。products 传 name 和 cas，可选 hazard（货物危险性）、tax、rebate；product update 保留 id。history update 传 mode 和 values，服务端重算结果并保留原记录 id 和日期。工厂 update 保留 id 和 createdAt。货代报价传 agent、origin、destination、transportMode、valid、sea、local；整柜再传 containerType，拼箱/空运再传 quantity 和 quantityUnit；拼箱可选传 bulky（是/否），bulky 为「是」时须传 volume（CBM）。history 传 mode 和 values，结果由服务计算；customerTerm 为对客条款，旧 term 不作为对客条款。' },
         override: { type: 'boolean', description: 'products add 时，若该 CAS 已由报价或核算派生，可传 true 保存手工目录覆盖。' },

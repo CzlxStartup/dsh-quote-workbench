@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { apply, CRM_SYNC_ENABLED, inject } from './index.js';
 import { QuoteWorkbench, sanitizeQuoteRecords } from './service.js';
 import { defaults, samples } from './domain.js';
 function fixture(initial = {}) {
@@ -380,4 +381,60 @@ test('an unavailable parsing model tells the user where to change it', async () 
   const llm = fakeLlm('', { prepareCall: async () => { throw Error('no adapter'); } });
   const service = new QuoteWorkbench({ get: () => structuredClone(data), set: async value => { data = structuredClone(value); } }, llm, () => null);
   await assert.rejects(service.execute({ action: 'parse', raw: 'x' }), /解析模型不可用.*设置/);
+});
+
+test('plugin entry disables EspoCRM sync by default even if config had crmEnabled=true', async () => {
+  assert.equal(CRM_SYNC_ENABLED, false);
+  assert.equal(inject.includes('credentials'), false);
+  const routes = new Map();
+  const tools = new Map();
+  let state;
+  const ctx = {
+    effect(fn) { fn(); },
+    get() { return null; },
+    llm: fakeLlm('[]'),
+    storageDomain: {
+      async open(spec) {
+        state = structuredClone(spec.global.initial);
+        return {
+          close() {},
+          global: {
+            get: () => structuredClone(state),
+            set: async next => { state = spec.global.schema.parse(structuredClone(next)); },
+          },
+        };
+      },
+    },
+    connection: { fetch: { register(route) { routes.set(route.path, route); } } },
+    tools: { register(tool) { tools.set(tool.name, tool); } },
+  };
+  await apply(ctx, { crmEnabled: true, crmUrl: 'https://crm.example' });
+  assert.equal(routes.has('/api/quote-workbench/oauth/callback'), false);
+
+  const apiRoute = routes.get('/api/quote-workbench');
+  const post = async body => {
+    const response = await apiRoute.fetch(new Request('http://localhost/api/quote-workbench', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: JSON.stringify(body),
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  assert.deepEqual(await post({ action: 'crmState', probe: true }), {
+    status: 200,
+    body: { value: { enabled: false, scope: 'local' } },
+  });
+  const blocked = await post({ action: 'crmTest', url: 'https://crm.example', apiKey: 'secret' });
+  assert.equal(blocked.status, 403);
+  assert.match(blocked.body.error, /EspoCRM 同步功能已关闭/);
+
+  const added = await post({ action: 'add', kind: 'factories', revision: 0, record: quote });
+  assert.equal(added.status, 200);
+  assert.equal(added.body.value.factories.length, 1);
+  assert.equal(state.factories.length, 1);
+
+  const tool = tools.get('quote_workbench');
+  assert.equal(tool.parameters.properties.action.enum.includes('importPreflight'), false);
+  assert.equal('recordVersion' in tool.parameters.properties, false);
+  assert.equal('operationId' in tool.parameters.properties, false);
 });

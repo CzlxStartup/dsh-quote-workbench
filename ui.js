@@ -1,5 +1,5 @@
 // Bundled with domain.js by build.mjs; React is provided by Harness.
-function createUI(React, ctx, t, css) {
+function createUI(React, ctx, t, css, { crmSyncEnabled = false } = {}) {
   const h = React.createElement;
   const { useState, useEffect, useRef, useSyncExternalStore } = React;
   const fmt = n => Number.isFinite(n) ? n.toLocaleString('zh-CN', { maximumFractionDigits: 4, minimumFractionDigits: 2 }) : '—';
@@ -363,9 +363,11 @@ function createUI(React, ctx, t, css) {
       return h('label', { key: id, className: classes || undefined }, h('span', null, t(labels[id] || label)), control, invalid && h('span', { className: 'qw-field-error' }, t(invalidEtd ? 'ETD 只能输入英文字符、数字和标点' : invalidDigits ? '数量只能填写阿拉伯数字' : '不能包含中文')));
     }));
   }
+  const localConnection = { enabled: false, scope: 'local' };
   function App() {
-    const [connection, setConnection] = useState(null);
+    const [connection, setConnection] = useState(crmSyncEnabled ? null : localConnection);
     useEffect(() => {
+      if (!crmSyncEnabled) return undefined;
       const controller = new AbortController();
       connectionListeners.add(setConnection);
       api({ action: 'crmState', probe: true }, controller.signal).then(setConnection).catch(error => {
@@ -555,6 +557,7 @@ function createUI(React, ctx, t, css) {
       }, 120000);
       return () => { controller.abort(); clearInterval(timer); };
     }, [draftScope]);
+    useEffect(() => { if (historySource && Number.isSafeInteger(db?.revision) && !db.history.some(row => row.id === historySource)) setHistorySource(null); }, [historySource, db]);
     useEffect(() => { try { if (typeof localStorage !== 'undefined') localStorage.setItem(zoomStorageKey, String(zoom)); } catch { /* 隐私模式或宿主禁用存储时保持当前缩放 */ } }, [zoom]);
     useEffect(() => {
       if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -1827,7 +1830,7 @@ function createUI(React, ctx, t, css) {
         status && h('p', { className: 'qw-settings-status', role: 'status' }, status),
         !state && !error && h('p', { className: 'qw-note' }, t('正在读取可用模型…')),
         state && h('p', { className: 'qw-note' }, state.effective ? `${t('当前生效')}：${state.effective.label}` : t('当前没有可用模型。请先在 Harness 设置里接入模型，或选择「跟随 Harness 默认模型」。')),
-        state && !providers.length && h('p', { className: 'qw-note' }, t('没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。'))), h(CrmSettings));
+        state && !providers.length && h('p', { className: 'qw-note' }, t('没有发现已公布模型的提供方；仍可跟随 Harness 默认模型，或先到 设置 → 模型 接入模型。'))), crmSyncEnabled && h(CrmSettings));
   }
   return { App, Icon, Settings };
 }

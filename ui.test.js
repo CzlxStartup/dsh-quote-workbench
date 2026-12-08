@@ -98,7 +98,7 @@ const addDays = (value, days) => {
   const [year, month, day] = value.split('-').map(Number);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 };
-async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest, oauth, importReport } = {}) {
+async function mount(t, seed = {}, parseResponses = [], storedSession = null, { component = 'App', crmTest, oauth, importReport, crmSyncEnabled = Boolean(crmTest || oauth || importReport) } = {}) {
   const driver = renderer(), requests = [], downloads = [], sessionValues = storedSession || new Map();
   const memory = { revision: 7, factories: [], products: [], history: [], freights: [], containers: [], ...copy(seed) };
   class FakeBlob {
@@ -169,7 +169,7 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
     },
   });
   vm.runInContext(`${domainSource}\n${uiSource}\n;globalThis.testUI = createUI; globalThis.testCalculate = calculate; globalThis.testCalculateContainer = calculateContainer;`, sandbox, { filename: 'quote-workbench-ui.vm.js' });
-  const createApp = () => sandbox.testUI(driver.React, { locale: { subscribe: () => () => {}, getSnapshot: () => 'zh-CN' } }, s => s, '')[component];
+  const createApp = () => sandbox.testUI(driver.React, { locale: { subscribe: () => () => {}, getSnapshot: () => 'zh-CN' } }, s => s, '', crmSyncEnabled ? { crmSyncEnabled: true } : undefined)[component];
   let App = createApp();
   driver.mount(App); await driver.flush(); t.after(() => driver.dispose());
   const api = {
@@ -204,6 +204,18 @@ async function mount(t, seed = {}, parseResponses = [], storedSession = null, { 
   };
   return api;
 }
+
+test('EspoCRM sync is disabled by default in both workbench and settings UI', async t => {
+  const app = await mount(t, { factories: [factory('local-1')] });
+  assert.equal(app.requests.some(request => request.action === 'crmState'), false);
+  assert.doesNotMatch(text(app.tree), /EspoCRM|迁移本机记录/);
+  assert.match(text(app.tree), /记录保存在 Harness 中/);
+
+  const settings = await mount(t, {}, [], null, { component: 'Settings' });
+  assert.equal(settings.requests.some(request => request.action === 'crmState'), false);
+  assert.match(text(settings.tree), /AI 报价解析/);
+  assert.doesNotMatch(text(settings.tree), /EspoCRM/);
+});
 
 test('backup preview leaves workbench tabs available and keeps the pending report until closed', async t => {
     const report = {
